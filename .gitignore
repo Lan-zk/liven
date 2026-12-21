@@ -1,0 +1,8 @@
+/tools/
+/work/
+/phase0/work/
+**/target/
+/phase0/l2-prototype/classes/
+/phase0/l2-prototype/hotdev-agent.jar
+*.log
+.idea/
