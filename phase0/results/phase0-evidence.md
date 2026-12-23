@@ -8,7 +8,7 @@
 
 ```text
 HOTSWAP AGENT: ... INFO (org.hotswap.agent.HotswapAgent) - Loading Hotswap agent 2.0.5 - unlimited runtime class redefinition.
-Starting HotswapAgent 'E:\File\self\github\java-hot-dev\tools\jbr-21\lib\hotswap\hotswap-agent.jar'
+Starting HotswapAgent 'E:\File\self\github\liven\tools\jbr-21\lib\hotswap\hotswap-agent.jar'
 HOTSWAP AGENT: ... INFO (org.hotswap.agent.config.PluginRegistry) - Plugin 'org.hotswap.agent.plugin.hotswapper.HotswapperPlugin' initialized in ClassLoader 'jdk.internal.loader.ClassLoaders$AppClassLoader@55f96302'.
 HOTSWAP AGENT: ... INFO (org.hotswap.agent.plugin.spring.SpringPlugin) - Spring plugin initialized - Spring core version '5.3.31'
 HOTSWAP AGENT: ... INFO (org.hotswap.agent.plugin.tomcat.TomcatPlugin) - Tomcat plugin initialized - Tomcat version '9.0.83.0'
@@ -19,7 +19,7 @@ Started HelloApplication in 5.56 seconds (JVM running for 6.904)
 方法体热替换（HelloService v1→v2）：
 
 ```text
-HOTSWAP AGENT: 16:37:36.969 RELOAD (org.hotswap.agent.config.PluginManager) - Reloading classes [com.example.hotdev.HelloService] (autoHotswap)
+HOTSWAP AGENT: 16:37:36.969 RELOAD (org.hotswap.agent.config.PluginManager) - Reloading classes [com.example.liven.HelloService] (autoHotswap)
 ```
 
 发布后 99ms 内 `GET /hello` 返回 `v2`。无“重定义成功”专用日志。
@@ -27,7 +27,7 @@ HOTSWAP AGENT: 16:37:36.969 RELOAD (org.hotswap.agent.config.PluginManager) - Re
 canary（touch `HelloApplication.class` 5 次）：
 
 ```text
-Reloading classes [com.example.hotdev.HelloApplication] (autoHotswap)  # 258/237/354/240/372 ms
+Reloading classes [com.example.liven.HelloApplication] (autoHotswap)  # 258/237/354/240/372 ms
 SpringBeanReload ... no change, ignore reloading ...                    # 2.0–2.25 s
 ```
 
@@ -45,7 +45,7 @@ SpringBeanReload ... no change, ignore reloading ...                    # 2.0–
 删除 `GreetingController.java` 后：
 
 ```json
-{"status":"published","deleted":["com\\example\\hotdev\\GreetingController.class"]}
+{"status":"published","deleted":["com\\example\\liven\\GreetingController.class"]}
 ```
 
 - 运行中 `GET /ping` 仍返回 200 `pong-1`（HSA 不监听 DELETE）
@@ -55,10 +55,10 @@ SpringBeanReload ... no change, ignore reloading ...                    # 2.0–
 失败（改父类 BaseA→BaseB）：
 
 ```text
-HOTSWAP AGENT: 16:39:53.291 ERROR (org.hotswap.agent.config.PluginManager) - ... Fail to reload classes [com.example.hotdev.HelloService] (autoHotswap), msg is java.lang.UnsupportedOperationException: class redefinition failed: attempted to change superclass or interfaces
+HOTSWAP AGENT: 16:39:53.291 ERROR (org.hotswap.agent.config.PluginManager) - ... Fail to reload classes [com.example.liven.HelloService] (autoHotswap), msg is java.lang.UnsupportedOperationException: class redefinition failed: attempted to change superclass or interfaces
 ```
 
-- 运行时 `/meta` 仍 `super=com.example.hotdev.BaseA`，`/hello=v3`
+- 运行时 `/meta` 仍 `super=com.example.liven.BaseA`，`/hello=v3`
 - 恢复 `extends BaseA` + message v4 后再次 reload 成功（2.0.5 已修复 #688）
 - 通过的标准能力：移除接口、加字段/方法、加父类、加接口
 - 通过 L2 原型 + JBR21 `-XX:+AllowEnhancedClassRedefinition`（标准 `Instrumentation.redefineClasses`）：
@@ -93,7 +93,7 @@ Boot 4.0.1（JBR21 + HSA 2.0.5，Spring 7.0.2 / Tomcat 11.0.15.0）：
 
 ## P0-9：L2 原型
 
-产物：`phase0/l2-prototype/hotdev-agent.jar`（Java 8 字节码，`Premain-Class: com.example.hotdev.agent.HotdevAgent`）
+产物：`phase0/l2-prototype/liven-agent.jar`（Java 8 字节码，`Premain-Class: com.example.liven.agent.LivenAgent`）
 
 | 运行环境 | 变更 | 结果 |
 |---|---|---|
@@ -108,7 +108,7 @@ Boot 4.0.1（JBR21 + HSA 2.0.5，Spring 7.0.2 / Tomcat 11.0.15.0）：
 ## P0-10：Windows 长 classpath
 
 - `@argfile`：classpath 字符串长度 47,073，argfile 47,279 字节；JBR21 启动成功，`/hello2`=v10
-  - 反斜杠路径首次失败：`ClassNotFoundException: com.example.hotdev.HelloApplication`；改为 `/` 后成功
+  - 反斜杠路径首次失败：`ClassNotFoundException: com.example.liven.HelloApplication`；改为 `/` 后成功
 - JDK 8 pathing jar：manifest `Class-Path: file:/E:/.../publish/ file:/D:/.../*.jar ...`，按 70 字节硬切续行（56 行 manifest）；`java -javaagent:... -cp pathing.jar ...` 启动成功，`/hello2`=v8
 
 ## P0-11：随机端口/context-path
@@ -122,7 +122,7 @@ Started HelloApplication in 3.947 seconds (process running for 4.998)
 
 ## P0-14：JDK 8 L3 冒烟
 
-`java -cp "<publish>;<cp.txt>" com.example.hotdev.HelloApplication --server.port=18082`（无 agent）
+`java -cp "<publish>;<cp.txt>" com.example.liven.HelloApplication --server.port=18082`（无 agent）
 
 ```text
 Started HelloApplication in 8.599 seconds (JVM running for ...)

@@ -32,7 +32,7 @@ Phase 0 清单（P0-1..P0-14）的核心项已验证，**L1 测试组合成立**
 | 项 | 状态 | 结果与证据（详见 `results/phase0-evidence.md`） |
 |---|---|---|
 | P0-1 JBR21+HSA2.0.5+Boot2.7 启动 | 通过 | `Loading Hotswap agent 2.0.5`、`Starting HotswapAgent '<jbr>/lib/hotswap/hotswap-agent.jar'`、HotswapperPlugin/SpringBootPlugin/SpringPlugin/TomcatPlugin 初始化；Spring 5.3.31 / Tomcat 9.0.83；`/hello2` 正常 |
-| P0-2 `-DautoHotswap=true` + fatjar 无生成 properties | 通过 | v1→v2：`Reloading classes [com.example.hotdev.HelloService] (autoHotswap)`，发布后 99ms 内 `/hello` 返回 v2；Tomcat 子 loader 复用父 jar 的 `hotswap-agent.properties` |
+| P0-2 `-DautoHotswap=true` + fatjar 无生成 properties | 通过 | v1→v2：`Reloading classes [com.example.liven.HelloService] (autoHotswap)`，发布后 99ms 内 `/hello` 返回 v2；Tomcat 子 loader 复用父 jar 的 `hotswap-agent.properties` |
 | P0-3 canary | 通过 | touch `HelloApplication.class` 连续 5 次：237–372ms 出现 Reloading；SpringBeanReload 2.0–2.25s；JBR17 331ms、JBR25 467ms；均无错误 |
 | P0-4 publish 隔离/编译失败/删除 | 通过（部分项说明） | 编译失败时 `compile-publish.ps1` 返回 `compile_error`、publish 未变、`/hello2` 仍 v4；Maven 编译失败清空 `target/classes`（只剩 `application.properties`）；删除 `GreetingController.java` 后 target/publish 已删除该 class，但运行中 `/ping` 仍 200 → 删除/重命名必须 `restart_required`；`no_changes` 分支未单测 |
 | P0-5 失败语义/JBR 结构边界 | 通过 | JBR21：移除 `implements Marker` 成功（interfaces=[]）；加字段/方法成功；加父类 BaseA 成功；加接口 Serializable 成功；改父类 BaseA→BaseB 失败：`UnsupportedOperationException: class redefinition failed: attempted to change superclass or interfaces`，运行时保持旧父类；失败后恢复并再次 reload 成功（2.0.5 #688 已修复） |
@@ -66,10 +66,10 @@ Phase 0 清单（P0-1..P0-14）的核心项已验证，**L1 测试组合成立**
 # 3) L1 启动（JBR21 + HSA）
 tools/jbr-21/bin/java.exe -XX:+AllowEnhancedClassRedefinition -XX:HotswapAgent=fatjar `
   -DautoHotswap=true -DLOGFILE=work/run1/hotswap-agent.log `
-  -cp "<publish>;<target/cp.txt 内容>" com.example.hotdev.HelloApplication
+  -cp "<publish>;<target/cp.txt 内容>" com.example.liven.HelloApplication
 # 4) L2 启动（标准 JDK + 原型 agent）
-java -javaagent:phase0/l2-prototype/hotdev-agent.jar=config=<agent-config.properties> `
-  -cp "<publish>;<cp.txt>" com.example.hotdev.HelloApplication
+java -javaagent:phase0/l2-prototype/liven-agent.jar=config=<agent-config.properties> `
+  -cp "<publish>;<cp.txt>" com.example.liven.HelloApplication
 ```
 
 更多原始证据（日志行、时间、响应）见 `phase0/results/phase0-evidence.md`。

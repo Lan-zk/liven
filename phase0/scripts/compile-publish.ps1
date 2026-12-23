@@ -1,5 +1,5 @@
 param(
-  [string]$Fixture = 'E:\File\self\github\java-hot-dev\phase0\fixtures\boot27-hello',
+  [string]$Fixture = 'E:\File\self\github\liven\phase0\fixtures\boot27-hello',
   [Parameter(Mandatory=$true)][string]$PublishDir
 )
 

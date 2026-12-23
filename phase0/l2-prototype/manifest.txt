@@ -1,5 +1,5 @@
 Manifest-Version: 1.0
-Premain-Class: com.example.hotdev.agent.HotdevAgent
+Premain-Class: com.example.liven.agent.LivenAgent
 Can-Redefine-Classes: true
 Can-Retransform-Classes: true
 

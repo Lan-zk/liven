@@ -1,25 +1,25 @@
-# java-hot-dev
+# liven
 
 在 agent 对话中启动 Java / Spring Boot 项目并做热替换的本地开发工具（CLI + Skill）。当前版本：**V1.0.0**（由 Phase 0 事实验证推进到可日常使用的完整 CLI）。
 
 目标工作流：
 
-1. 由 agent 运行 `hotdev doctor` 判断项目可用的热替换层级；
-2. `hotdev start` 编译、隔离发布并启动项目；
-3. 小改动后运行 `hotdev apply` 热替换；无法热替换时返回 `restart_required`，按需 `hotdev restart`；
-4. 用 `hotdev verify` / HTTP 请求验证实际行为。
+1. 由 agent 运行 `liven doctor` 判断项目可用的热替换层级；
+2. `liven start` 编译、隔离发布并启动项目；
+3. 小改动后运行 `liven apply` 热替换；无法热替换时返回 `restart_required`，按需 `liven restart`；
+4. 用 `liven verify` / HTTP 请求验证实际行为。
 
 ## 安装 / 构建
 
-前置：JDK 21 用于构建 CLI（产物为 Java 8 兼容字节码）；项目需要 Maven 或 Gradle；JBR 与 HotSwapAgent 由 `hotdev setup` 注册。
+前置：JDK 21 用于构建 CLI（产物为 Java 8 兼容字节码）；项目需要 Maven 或 Gradle；JBR 与 HotSwapAgent 由 `liven setup` 注册。
 
 ```bash
-# 在仓库根目录构建；-Install 会安装到 ~/.hotdev/bin/hotdev.jar 并生成 hotdev.cmd / hotdev.sh
+# 在仓库根目录构建；-Install 会安装到 ~/.liven/bin/liven.jar 并生成 liven.cmd / liven.sh
 powershell -NoProfile -ExecutionPolicy Bypass -File cli/build.ps1 -Install
 
 # 注册 JBR 与 HotSwapAgent（只需一次；路径按本机实际位置）
-hotdev setup --jbr-home <JBR 目录> --hsa-jar <hotswap-agent-2.0.5.jar>
-hotdev setup                # 查看已登记工具
+liven setup --jbr-home <JBR 目录> --hsa-jar <hotswap-agent-2.0.5.jar>
+liven setup                # 查看已登记工具
 ```
 
 - HotSwapAgent 固定 2.0.5（SHA-256 `85c1e1bea360303dabbc66e4a75e2de7630da5db401edbf3aaddb200bf970f77`）。
@@ -30,19 +30,19 @@ hotdev setup                # 查看已登记工具
 
 ```bash
 cd <项目目录>
-hotdev doctor            # 推荐层级、工具链组合、阻塞项与警告
-hotdev start             # 编译 → 发布 → 启动 → L1 canary / L2 agent 校验
-hotdev verify --url http://127.0.0.1:8080/hello --expect v1
+liven doctor            # 推荐层级、工具链组合、阻塞项与警告
+liven start             # 编译 → 发布 → 启动 → L1 canary / L2 agent 校验
+liven verify --url http://127.0.0.1:8080/hello --expect v1
 
 # 修改方法体后
-hotdev apply             # L1: triggered（需行为验证）；L2: applied
-hotdev verify --url http://127.0.0.1:8080/hello --expect v2
+liven apply             # L1: triggered（需行为验证）；L2: applied
+liven verify --url http://127.0.0.1:8080/hello --expect v2
 
 # 结构性/资源/删除等变更返回 restart_required（exit 4）
-hotdev restart           # 复用已发布产物重启；--build 可先重新编译
-hotdev status
-hotdev logs --lines 80   # --agent 看 HSA 日志；--err 看 stderr
-hotdev stop
+liven restart           # 复用已发布产物重启；--build 可先重新编译
+liven status
+liven logs --lines 80   # --agent 看 HSA 日志；--err 看 stderr
+liven stop
 ```
 
 所有命令（除 `logs` 与 `help`）向 stdout 输出单行 JSON；诊断信息、构建日志与状态在 JSON 字段中返回。
@@ -52,7 +52,7 @@ hotdev stop
 | 命令 | 说明 |
 |---|---|
 | `doctor` | 检测构建工具、主类、JDK/JBR/HSA、Spring Boot 版本，评估 L1/L2/L3 可用性与推荐层级；无可用层级返回 exit 2 |
-| `setup` | 注册 JBR（`~/.hotdev/tools/jbr/<major>/path.txt` 指针）与 HSA（`~/.hotdev/tools/hsa/<version>/hotswap-agent.jar`）；`--jbr-home`、`--hsa-jar` 可组合使用 |
+| `setup` | 注册 JBR（`~/.liven/tools/jbr/<major>/path.txt` 指针）与 HSA（`~/.liven/tools/hsa/<version>/hotswap-agent.jar`）；`--jbr-home`、`--hsa-jar` 可组合使用 |
 | `start` | 编译、全量同步 publish、按层级启动并等待就绪；L1 执行 canary，L2 校验 agent；auto 模式下运行期失败会按 L1→L2→L3 回退 |
 | `apply` | 增量编译 → 与 publish 哈希比对 → 按层级预检/热替换；`--auto-restart` 可在需要重启时自动重启；`--force` 跳过 dirty 会话保护 |
 | `restart` | 停止并重启会话（默认复用上次 publish 与 classpath；`--build` 先编译并重新全量同步；`--layer` 可切换层级） |
@@ -79,11 +79,11 @@ hotdev stop
 | `compile_error` | 编译失败；publish 未被改动 | 修复后重试 |
 | `applied` | L2 `redefineClasses` 全部成功；或 `--auto-restart` 完成了重启 | verify_behavior |
 | `triggered` | L1 已发布并观察到 HSA `Reloading` / `add new spring bean` 证据（或新增类未加载）；L2 仅未加载类时发布新字节 | verify_behavior |
-| `partial` | L2 部分类成功、部分失败；会话标记 dirty | hotdev restart |
-| `rejected` | agent/JVM 拒绝重定义；会话标记 dirty | hotdev restart |
-| `restart_required` | 层级/变更类型不支持热替换（删除、资源、层级、`<clinit>`、L2 结构变更等），新字节已写入 publish；会话标记 dirty | hotdev restart |
-| `session_error` | L2 agent 不可达或状态错误 | hotdev restart |
-| `no_changes` 之外不会自动 restart | 默认需显式 `restart`；`--auto-restart` 或 `.hotdev.json` 的 `autoRestartOnUnsupported` 可开启自动重启 | |
+| `partial` | L2 部分类成功、部分失败；会话标记 dirty | liven restart |
+| `rejected` | agent/JVM 拒绝重定义；会话标记 dirty | liven restart |
+| `restart_required` | 层级/变更类型不支持热替换（删除、资源、层级、`<clinit>`、L2 结构变更等），新字节已写入 publish；会话标记 dirty | liven restart |
+| `session_error` | L2 agent 不可达或状态错误 | liven restart |
+| `no_changes` 之外不会自动 restart | 默认需显式 `restart`；`--auto-restart` 或 `.liven.json` 的 `autoRestartOnUnsupported` 可开启自动重启 | |
 
 ## 三层策略
 
@@ -109,12 +109,12 @@ hotdev stop
 
 - L1 只对上述已实测组合标记 `tested`；其他 JDK/Boot 组合为 `experimental`，需要 `allowExperimental`（CLI `--allow-experimental` 或配置项）。
 - 已知阻塞组合：Spring Boot 1.x、Boot 2.x + JBR 25、JBR < 17、JBR 未开启 enhanced redefinition。
-- 多模块 Maven（单层聚合，`module` + `-pl -am`）已纳入 `tested`：夹具 `common` + `app`（Boot 3.5.0）与真实多模块项目（Boot 3.2.12，JDK21/JBR21）均验证了 L1/L2 修改应用模块与公共/依赖模块生效；Windows + Maven 多模块可直接 `hotdev start` 自动选 L1，无需 `--allow-experimental`。多级嵌套或非 JBR21 的多模块 L1 仍为 `experimental`。
+- 多模块 Maven（单层聚合，`module` + `-pl -am`）已纳入 `tested`：夹具 `common` + `app`（Boot 3.5.0）与真实多模块项目（Boot 3.2.12，JDK21/JBR21）均验证了 L1/L2 修改应用模块与公共/依赖模块生效；Windows + Maven 多模块可直接 `liven start` 自动选 L1，无需 `--allow-experimental`。多级嵌套或非 JBR21 的多模块 L1 仍为 `experimental`。
 - Gradle 构建路径已实现（`classes` + init script 输出 runtimeClasspath），本机无 Gradle 未实测，标记 `experimental`。
 
-## 配置 `.hotdev.json`
+## 配置 `.liven.json`
 
-放在项目根或启动模块根（根配置与模块配置合并，模块覆盖根）；CLI 选项优先。
+放在项目根或启动模块根（根配置与模块配置合并，模块覆盖根；兼容读取旧 `.hotdev.json`，`.liven.json` 优先）；CLI 选项优先。
 
 ```json
 {
@@ -155,7 +155,7 @@ hotdev stop
 
 ## 状态、日志与安全
 
-- 状态目录：`~/.hotdev/projects/<sha1(realpath(projectRoot) + "::" + module)[:16]>/`
+- 状态目录：`~/.liven/projects/<sha1(realpath(projectRoot) + "::" + module)[:16]>/`
   - `publish/`：隔离发布目录，作为应用 classpath 第一项；编译失败不会触碰它
   - `session.json`、`lock`、`cp.txt`、`app.log`、`app.err.log`、`hotswap-agent.log`
   - L2：`agent-config.properties`（token/root；token 不进入命令行）与 `agent-handshake.properties`（随机回环端口）
