@@ -38,6 +38,13 @@ $manifest = Join-Path $build "MANIFEST.MF"
 if ($LASTEXITCODE -ne 0) { throw "jar failed" }
 Write-Output "built: $outJar"
 
+$skillRoot = Join-Path (Split-Path -Parent $root) "skills\liven"
+$skillBin = Join-Path $skillRoot "bin"
+if (Test-Path $skillBin) {
+    Copy-Item -Force $outJar (Join-Path $skillBin "liven.jar")
+    Write-Output "bundled: $skillBin\liven.jar"
+}
+
 if ($Install) {
     $binDir = Join-Path $env:USERPROFILE ".liven\bin"
     New-Item -ItemType Directory -Force $binDir | Out-Null

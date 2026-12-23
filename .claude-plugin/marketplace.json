@@ -1,0 +1,24 @@
+{
+  "name": "liven",
+  "owner": {
+    "name": "Lan-zk"
+  },
+  "metadata": {
+    "description": "Local hot reload for Java/Spring Boot projects in coding agents",
+    "version": "1.0.0"
+  },
+  "plugins": [
+    {
+      "name": "liven",
+      "description": "Start local Java/Spring Boot projects and hot reload changes without restarting",
+      "version": "1.0.0",
+      "source": "./",
+      "strict": false,
+      "author": {
+        "name": "Lan-zk"
+      },
+      "homepage": "https://github.com/Lan-zk/liven",
+      "repository": "https://github.com/Lan-zk/liven"
+    }
+  ]
+}

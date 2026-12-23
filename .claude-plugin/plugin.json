@@ -1,0 +1,18 @@
+{
+  "name": "liven",
+  "description": "Local hot reload for Java/Spring Boot projects in coding agents",
+  "version": "1.0.0",
+  "author": {
+    "name": "Lan-zk"
+  },
+  "homepage": "https://github.com/Lan-zk/liven",
+  "repository": "https://github.com/Lan-zk/liven",
+  "keywords": [
+    "skills",
+    "agent-skills",
+    "claude-code",
+    "java",
+    "spring-boot",
+    "hot-reload"
+  ]
+}

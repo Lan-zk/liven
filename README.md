@@ -19,9 +19,32 @@
 | 项目运行 | L2 / L3：标准 JDK 8 / 17 / 21；L1：JBR 17 / 21 / 25 + HotSwapAgent 2.0.5 |
 | 使用场景 | 本地开发；不涉及远程部署、容器、Kubernetes 或生产环境 |
 
-## 安装 / 构建
+## 安装
 
-前置：JDK 21 用于构建 CLI（产物为 Java 8 兼容字节码）；项目需要 Maven 或 Gradle；JBR 与 HotSwapAgent 由 `liven setup` 注册。
+### Agent Skill（推荐，一条命令）
+
+仓库包含自包含的 `skills/liven/`，内置 `bin/liven.jar`，无需本地构建：
+
+```bash
+npx skills add Lan-zk/liven --skill liven
+```
+
+按提示选择目标 agent（Claude Code、Codex、Pi 等）。安装后 agent 直接调用 skill 内的 `liven` CLI；L2/L3 不需要额外工具，L1 可按需执行一次 `liven setup --jbr-home <JBR 目录> --hsa-jar <hotswap-agent-2.0.5.jar>` 注册 JBR 与 HotSwapAgent。
+
+### Claude Code 插件
+
+```text
+/plugin marketplace add Lan-zk/liven
+/plugin install liven@liven
+```
+
+### 手动安装
+
+把 `skills/liven/` 复制到 agent 的 skills 目录（如 `~/.claude/skills/` 或 `.agents/skills/`）。skill 内的 `liven.cmd` / `liven.sh` 会优先使用同目录的 `liven.jar`。
+
+## 从源码构建 CLI（开发）
+
+前置：JDK 21 用于构建 CLI（产物为 Java 8 兼容字节码）；项目需要 Maven 或 Gradle；JBR 与 HotSwapAgent 由 `liven setup` 注册。构建会自动把 jar 同步到 `skills/liven/bin/liven.jar`；`-Install` 额外安装全局入口到 `~/.liven/bin/`。
 
 ```bash
 # 在仓库根目录构建；-Install 会安装到 ~/.liven/bin/liven.jar 并生成 liven.cmd / liven.sh
@@ -184,6 +207,8 @@ liven stop
 
 ## 目录
 
+- `skills/liven/` — 可分发的自包含 Agent Skill（`SKILL.md`、`references/`、`bin/liven.cmd`、`bin/liven.sh`、`bin/liven.jar`）
+- `.claude-plugin/` — Claude Code 插件市场与插件清单
 - `cli/` — V1 CLI 与 L2 agent 源码、构建脚本（`cli/build.ps1`）
 - `docs/DESIGN.md` — V1 设计、协议与边界
 - `phase0/` — Phase 0 事实钉死实验、证据与夹具
