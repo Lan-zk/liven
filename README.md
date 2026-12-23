@@ -9,6 +9,16 @@
 3. 小改动后运行 `liven apply` 热替换；无法热替换时返回 `restart_required`，按需 `liven restart`；
 4. 用 `liven verify` / HTTP 请求验证实际行为。
 
+## 环境与系统要求
+
+| 项 | 要求 |
+|---|---|
+| 操作系统 | 当前仅在 **Windows** 实测（PowerShell / cmd）；Linux、macOS 未验证 |
+| 构建 CLI | JDK 21（`cli/build.ps1` 构建出 Java 8 兼容字节码的 `liven.jar`） |
+| 项目构建 | Maven（已测试，含单层多模块聚合）；Gradle 路径已实现但未实测（experimental） |
+| 项目运行 | L2 / L3：标准 JDK 8 / 17 / 21；L1：JBR 17 / 21 / 25 + HotSwapAgent 2.0.5 |
+| 使用场景 | 本地开发；不涉及远程部署、容器、Kubernetes 或生产环境 |
+
 ## 安装 / 构建
 
 前置：JDK 21 用于构建 CLI（产物为 Java 8 兼容字节码）；项目需要 Maven 或 Gradle；JBR 与 HotSwapAgent 由 `liven setup` 注册。
