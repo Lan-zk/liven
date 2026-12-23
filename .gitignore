@@ -6,3 +6,6 @@
 /phase0/l2-prototype/hotdev-agent.jar
 *.log
 .idea/
+
+# CLI build output
+/cli/build/
