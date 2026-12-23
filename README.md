@@ -93,13 +93,14 @@ hotdev stop
 | **L2** | 自研 Java agent（Java 8 字节码，回环 token 控制端口，`Instrumentation.redefineClasses`） | 标准 JDK 8/17/21，无需 JBR | 仅方法体（含 L2 预检确认：字段/方法/注解/父类/接口/`<clinit>` 不变） | 不处理结构、注解、新增类、删除、资源；不可用时 fail-open，不阻止应用启动 |
 | **L3** | 停止 + 重启 | 所有项目兜底 | 任意变更（重启生效） | 非热替换 |
 
-层级选择：`layer=auto` 时按“L1（tested；或 experimental 且 `allowExperimental`）→ L2 → L3”选择；显式 `--layer` 不做回退，不可用直接报错（exit 2）。多模块 Maven 与 Gradle 目前标记为 experimental（见下）。
+层级选择：`layer=auto` 时按“L1（tested；或 experimental 且 `allowExperimental`）→ L2 → L3”选择；显式 `--layer` 不做回退，不可用直接报错（exit 2）。多模块 Maven 已纳入 tested；Gradle 仍标记为 experimental（见下）。
 
 ### 已验证组合（Windows，2026-12-23）
 
 | 组合 | L1 | L2 | L3 |
 |---|---|---|---|
 | JBR 21 + Boot 2.7.18（release 8/17） | tested（方法体、新 Bean、层级拒绝、canary） | tested | tested |
+| JBR 21 + Boot 3.2.12（多模块 Maven） | tested（方法体、新 Bean、canary、多模块） | tested（方法体、多模块） | tested |
 | JBR 21 + Boot 3.5.0 | tested（方法体、新控制器、结构预检、多模块） | tested（JDK 8/17/21，多模块含公共模块变更） | tested |
 | JBR 21 + Boot 4.0.1 | tested（方法体） | tested | tested |
 | JBR 17.0.14 + Boot 3.5.0 | tested | - | - |
@@ -108,7 +109,7 @@ hotdev stop
 
 - L1 只对上述已实测组合标记 `tested`；其他 JDK/Boot 组合为 `experimental`，需要 `allowExperimental`（CLI `--allow-experimental` 或配置项）。
 - 已知阻塞组合：Spring Boot 1.x、Boot 2.x + JBR 25、JBR < 17、JBR 未开启 enhanced redefinition。
-- 多模块 Maven（单层聚合，`module` + `-pl -am`）已实测 L1/L2 修改应用模块与公共模块；因仅在单层聚合夹具上验证，默认标记 `experimental`（L2/L3 可用；L1 需 `--allow-experimental`）。
+- 多模块 Maven（单层聚合，`module` + `-pl -am`）已纳入 `tested`：夹具 `common` + `app`（Boot 3.5.0）与真实多模块项目（Boot 3.2.12，JDK21/JBR21）均验证了 L1/L2 修改应用模块与公共/依赖模块生效；Windows + Maven 多模块可直接 `hotdev start` 自动选 L1，无需 `--allow-experimental`。多级嵌套或非 JBR21 的多模块 L1 仍为 `experimental`。
 - Gradle 构建路径已实现（`classes` + init script 输出 runtimeClasspath），本机无 Gradle 未实测，标记 `experimental`。
 
 ## 配置 `.hotdev.json`
@@ -186,6 +187,6 @@ hotdev stop
 - L1/L2 的“成功”最终都需要行为验证；CLI 不替代业务断言（`verify --url --expect` 提供最小检查）。
 - 已有 Spring Bean 增加 `@Transactional`/代理级变更、删除类/资源、资源文件变更、父类/接口切换、静态初始化器变更需要重启（CLI 会返回 `restart_required`）。
 - L1 仅对已验证组合自动启用；未验证的 JDK/Boot 组合需要显式 `allowExperimental`。
-- Gradle 构建路径未在本机实测；多模块仅验证单层 Maven 聚合。
+- Gradle 构建路径未在本机实测；多模块仅验证单层 Maven 聚合（含 Boot 3.2.12 真实项目与 Boot 3.5 夹具），多级嵌套/上层聚合未验证。
 - 非 Windows 平台路径与实现按 POSIX 编写但未实测（doctor 标记 experimental 警告）。
 - 不涉及远程部署、容器、Kubernetes 或生产环境。

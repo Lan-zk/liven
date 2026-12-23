@@ -355,6 +355,27 @@ public final class Hotdev {
         cmd.add(mainClass);
         cmd.addAll(programArgs(ctx));
 
+        // Windows CreateProcess 命令行上限约 32767 字符，classpath 过长时改用 JDK 9+ 的 @argfile 传参
+        int cmdLength = 0;
+        for (String a : cmd) {
+            cmdLength += a.length() + 1;
+        }
+        if (Util.WINDOWS && java.major >= 9 && cmdLength > 30000) {
+            try {
+                File launchArgsFile = new File(ctx.stateDir, "launch-args.txt");
+                StringBuilder argText = new StringBuilder();
+                for (String a : cmd.subList(1, cmd.size())) {
+                    argText.append(quoteArgFileArg(a)).append('\n');
+                }
+                Util.writeText(launchArgsFile, argText.toString());
+                cmd = new ArrayList<String>();
+                cmd.add(java.exe);
+                cmd.add("@" + launchArgsFile.getAbsolutePath());
+            } catch (IOException e) {
+                throw new StartFailure("argfile_write_failed", "Cannot write launch argfile: " + e.getMessage(), "");
+            }
+        }
+
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.directory(cfg.moduleDir);
         pb.redirectOutput(ctx.appLog);
@@ -469,6 +490,11 @@ public final class Hotdev {
             }
         }
         if (port > 0) ProcessManager.waitPortClosed("127.0.0.1", port, 3000);
+    }
+
+    /** 把单个参数转成 JDK @argfile 的一行：统一用正斜杠避免反斜杠转义歧义，并加双引号容纳空格。 */
+    private static String quoteArgFileArg(String arg) {
+        return "\"" + arg.replace('\\', '/').replace("\"", "\\\"") + "\"";
     }
 
     private static List<String> programArgs(ProjectContext ctx) {

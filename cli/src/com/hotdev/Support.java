@@ -119,21 +119,24 @@ public final class Support {
         if (bootMajor == 1) l1.blockers.add("boot1_unsupported");
         if (bootMajor == 2 && jbr.major >= 25) l1.blockers.add("boot2_jbr25_incompatible");
         if (bootMajor == 0) l1.warnings.add("spring_boot_version_unknown");
+        boolean multiModule = !cfg.moduleRel.isEmpty();
+        boolean multiMaven = multiModule && "maven".equals(buildTool);
+        boolean multiL1Tested = multiMaven && jbr.major == 21;
         if (!Util.WINDOWS) l1.warnings.add("non_windows_untested");
-        if (!cfg.moduleRel.isEmpty()) l1.warnings.add("multi_module_untested");
+        if (multiModule && !multiL1Tested) l1.warnings.add("multi_module_untested");
 
         boolean tested = false;
         if (bootMajor == 0) {
             tested = false;
         } else if (jbr.major == 21 && (bootMajor == 2 && bootMinor(boot) == 7
-                || bootMajor == 3 && bootMinor(boot) == 5
+                || bootMajor == 3 && (bootMinor(boot) == 2 || bootMinor(boot) == 5)
                 || bootMajor == 4 && bootMinor(boot) == 0)) {
             tested = true;
         } else if ((jbr.major == 17 || jbr.major == 25) && bootMajor == 3 && bootMinor(boot) == 5) {
             tested = true;
         }
         if (!Util.WINDOWS) tested = false;
-        if (!cfg.moduleRel.isEmpty()) tested = false;
+        if (multiModule && !multiL1Tested) tested = false;
         if (l1.blockers.isEmpty()) {
             if (tested) {
                 l1.supportLevel = "tested";
@@ -167,10 +170,10 @@ public final class Support {
         if (pj.major > 0 && pj.major < 8) l2.blockers.add("jdk_too_old");
         if (l2.blockers.isEmpty()) {
             l2.available = true;
-            l2.supportLevel = (Util.WINDOWS && "maven".equals(buildTool) && cfg.moduleRel.isEmpty()) ? "tested" : "experimental";
+            l2.supportLevel = (Util.WINDOWS && "maven".equals(buildTool)) ? "tested" : "experimental";
             if (!Util.WINDOWS) l2.warnings.add("non_windows_untested");
             if ("gradle".equals(buildTool)) l2.warnings.add("gradle_untested");
-            if (!cfg.moduleRel.isEmpty()) l2.warnings.add("multi_module_untested");
+            if (multiModule && !"maven".equals(buildTool)) l2.warnings.add("multi_module_untested");
             if (!l2.warnings.isEmpty() && "tested".equals(l2.supportLevel)) l2.supportLevel = "experimental";
         }
 
@@ -196,7 +199,10 @@ public final class Support {
         if (std.exe == null) l3.blockers.add("java_runtime_missing");
         if (l3.blockers.isEmpty()) {
             l3.available = true;
-            l3.supportLevel = (Util.WINDOWS && "maven".equals(buildTool) && cfg.moduleRel.isEmpty()) ? "tested" : "experimental";
+            l3.supportLevel = (Util.WINDOWS && "maven".equals(buildTool)) ? "tested" : "experimental";
+            if (!Util.WINDOWS) l3.warnings.add("non_windows_untested");
+            if ("gradle".equals(buildTool)) l3.warnings.add("gradle_untested");
+            if (multiModule && !"maven".equals(buildTool)) l3.warnings.add("multi_module_untested");
             if (!l3.warnings.isEmpty() && "tested".equals(l3.supportLevel)) l3.supportLevel = "experimental";
         }
 

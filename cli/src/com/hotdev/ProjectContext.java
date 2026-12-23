@@ -84,7 +84,10 @@ public final class ProjectContext {
         detectBuildTool();
         readApplicationProperties();
         detectedMainClass = findMainClass(false);
-        springBootVersion = detectBootVersionFromBuildFile();
+        // Boot version may come from an external parent BOM visible only on the resolved classpath.
+        String fromBuild = detectBootVersionFromBuildFile();
+        if (fromBuild != null) springBootVersion = fromBuild;
+        else if (springBootVersion == null) reloadClasspathFromFile();
         springBootMajor = majorOf(springBootVersion);
         resolveJavaInfo();
     }

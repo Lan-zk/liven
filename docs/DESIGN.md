@@ -25,9 +25,9 @@
 
 - `doctor` 输出 `combo`（OS、构建工具、主类、JDK/JBR/HSA 版本、Boot 版本、模块）与每层 `available/supportLevel/blockers/warnings/capabilities`。
 - L1 阻塞：无构建工具/主类、JBR 缺失/非 JBR/不支持 enhanced redefinition/JBR<17、HSA 缺失、Boot 1.x、Boot 2.x + JBR 25。
-- L1 `tested` 组合：JBR21 + Boot 2.7/3.5/4.0，JBR17/25 + Boot 3.5（Windows、单模块）；其余无阻塞组合为 `experimental`，需要 `allowExperimental`。
-- L2 阻塞：无构建工具/主类、JDK<8；L3 阻塞同上。
-- 多模块与 Gradle 标记 `experimental`（Gradle 未实测；多模块仅在单层 Maven 聚合上实测）。
+- L1 `tested` 组合：JBR21 + Boot 2.7/3.2/3.5/4.0，JBR17/25 + Boot 3.5（Windows）；多模块 Maven 仅在 JBR21 下纳入 `tested`，其余无阻塞组合为 `experimental`，需要 `allowExperimental`。
+- L2 阻塞：无构建工具/主类、JDK<8；L3 阻塞同上。Windows + Maven（含单层多模块聚合）的 L2/L3 为 `tested`。
+- 多模块 Maven（单层聚合、Windows、JBR21）与 Gradle 区分：前者纳入 `tested`，Gradle 与非 JBR21 多模块 L1 仍为 `experimental`（Gradle 未实测）。
 
 ## 命令与状态机
 
@@ -111,6 +111,7 @@
 - L2：标准 JDK 8（Boot 2.7.18）、JDK 17/21（Boot 3.5.0）方法体 `applied`；结构变更预检 `restart_required` 且重启后新字段可见；JDK 8 上 `--auto-restart` 完成重启并加载新字段；agent 通信、fail-open 与重启流程正常。
 - L3：显式 L3 启动、`apply` 返回 `restart_required(layer_restart_only)`、`restart` 后新值生效。
 - 多模块 Maven（`common` + `app`）：L1（`--allow-experimental`）与 L2 修改应用模块和公共模块的方法体均可热替换生效。
+- 真实多模块项目（Boot 3.2.12，根聚合 + 应用模块 + 依赖模块，JDK21/JBR21）：L1 启动 ready≈67–68s、canary 245–358ms；新增 `@RestController` 后 `apply` 返回 `triggered`，接口 200 返回新值；修改方法体后 `apply` 返回 `triggered`，同 PID 接口返回新值；L2 启动 `agent_status_ok`，方法体 `apply` 返回 `applied` 且接口返回新值。默认 `hotdev start`（不带 `--allow-experimental`）自动选择 L1 且 `supportLevel=tested`。期间修复 start 结果中 classpath 推导的 Boot 版本被 `detectStatic` 置空的问题，并在 Windows 命令行超过 30000 字符时改用 JDK 9+ `@argfile` 传参（长 classpath 场景实测通过）；验证后已清理临时探针，未改动企业仓跟踪文件。
 - CLI 自身 bytecode 为 Java 8；在 JDK 8 上运行 `version` 与 `doctor` 正常。
 
-未实测：Gradle 构建路径（本机无 Gradle）、非 Windows 平台、真实大型 Spring 项目的全部代理/事务场景。
+未实测：Gradle 构建路径（本机无 Gradle）、非 Windows 平台、多级嵌套/上层聚合多模块、真实大型 Spring 项目的全部代理/事务场景。
