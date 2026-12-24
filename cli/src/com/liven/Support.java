@@ -121,12 +121,15 @@ public final class Support {
         if (bootMajor == 0) l1.warnings.add("spring_boot_version_unknown");
         boolean multiModule = !cfg.moduleRel.isEmpty();
         boolean multiMaven = multiModule && "maven".equals(buildTool);
-        boolean multiL1Tested = multiMaven && jbr.major == 21;
+        boolean nestedModule = cfg.moduleRel != null && (cfg.moduleRel.indexOf('/') >= 0 || cfg.moduleRel.indexOf('\\') >= 0);
+        boolean multiL1Tested = multiMaven && !nestedModule && jbr.major == 21;
         if (!Util.WINDOWS) l1.warnings.add("non_windows_untested");
         if (multiModule && !multiL1Tested) l1.warnings.add("multi_module_untested");
 
         boolean tested = false;
         if (bootMajor == 0) {
+            tested = false;
+        } else if (!"maven".equals(buildTool)) {
             tested = false;
         } else if (jbr.major == 21 && (bootMajor == 2 && bootMinor(boot) == 7
                 || bootMajor == 3 && (bootMinor(boot) == 2 || bootMinor(boot) == 5)
@@ -168,13 +171,11 @@ public final class Support {
         if (mainClass == null || mainClass.isEmpty()) l2.blockers.add("main_class_not_found");
         if (std.exe == null) l2.blockers.add("java_runtime_missing");
         if (pj.major > 0 && pj.major < 8) l2.blockers.add("jdk_too_old");
+        boolean testedPlatform = isTestedPlatform();
         if (l2.blockers.isEmpty()) {
             l2.available = true;
-            l2.supportLevel = (Util.WINDOWS && "maven".equals(buildTool)) ? "tested" : "experimental";
-            if (!Util.WINDOWS) l2.warnings.add("non_windows_untested");
-            if ("gradle".equals(buildTool)) l2.warnings.add("gradle_untested");
-            if (multiModule && !"maven".equals(buildTool)) l2.warnings.add("multi_module_untested");
-            if (!l2.warnings.isEmpty() && "tested".equals(l2.supportLevel)) l2.supportLevel = "experimental";
+            l2.supportLevel = testedPlatform ? "tested" : "experimental";
+            if (!testedPlatform) l2.warnings.add("platform_untested:" + System.getProperty("os.name", "unknown"));
         }
 
         // ---- L3 ----
@@ -199,11 +200,8 @@ public final class Support {
         if (std.exe == null) l3.blockers.add("java_runtime_missing");
         if (l3.blockers.isEmpty()) {
             l3.available = true;
-            l3.supportLevel = (Util.WINDOWS && "maven".equals(buildTool)) ? "tested" : "experimental";
-            if (!Util.WINDOWS) l3.warnings.add("non_windows_untested");
-            if ("gradle".equals(buildTool)) l3.warnings.add("gradle_untested");
-            if (multiModule && !"maven".equals(buildTool)) l3.warnings.add("multi_module_untested");
-            if (!l3.warnings.isEmpty() && "tested".equals(l3.supportLevel)) l3.supportLevel = "experimental";
+            l3.supportLevel = testedPlatform ? "tested" : "experimental";
+            if (!testedPlatform) l3.warnings.add("platform_untested:" + System.getProperty("os.name", "unknown"));
         }
 
         // ---- recommended ----
@@ -226,6 +224,13 @@ public final class Support {
             }
         }
         return ev;
+    }
+
+    /** L2/L3 are tested on Windows and Linux (Maven + Gradle, single or multi-module); macOS is not yet verified. */
+    private static boolean isTestedPlatform() {
+        if (Util.WINDOWS) return true;
+        String os = System.getProperty("os.name", "").toLowerCase();
+        return os.indexOf("linux") >= 0;
     }
 
     public static int bootMinor(String version) {

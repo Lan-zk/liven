@@ -38,19 +38,25 @@ public final class Liven {
     public static Outcome execute(String command, ProjectConfig cfg, Options opts) {
         if ("doctor".equals(command)) {
             Map<String, Object> report = Support.doctorReport(new ProjectContext(cfg));
+            if (!opts.bool("verbose")) slimDoctor(report);
             return new Outcome(report, Boolean.TRUE.equals(report.get("ok")) ? 0 : 2, null);
         }
+        if ("config".equals(command)) return new Outcome(configInfo(cfg), 0, null);
+        if ("init".equals(command)) return init(new ProjectContext(cfg), opts);
         if ("setup".equals(command)) {
             return setup(cfg, opts);
         }
         ProjectContext ctx = new ProjectContext(cfg);
-        if ("start".equals(command)) return start(ctx, opts);
+        if ("start".equals(command)) return maybeSlimStart(start(ctx, opts), opts);
+        if ("up".equals(command)) return maybeSlimStart(up(ctx, opts), opts);
+        if ("__start-worker".equals(command)) return startWorker(ctx, opts);
         if ("apply".equals(command)) return apply(ctx, opts);
-        if ("restart".equals(command)) return restart(ctx, opts);
+        if ("restart".equals(command)) return maybeSlimStart(restart(ctx, opts), opts);
         if ("stop".equals(command)) return stop(ctx, opts);
         if ("status".equals(command)) return status(ctx, opts);
         if ("logs".equals(command)) return logs(ctx, opts);
         if ("verify".equals(command)) return verify(ctx, opts);
+        if ("watch".equals(command)) return watch(ctx, opts);
         throw new LivenException(2, "Unknown command: " + command);
     }
 
@@ -58,33 +64,304 @@ public final class Liven {
 
     private static Outcome start(ProjectContext ctx, Options opts) {
         ctx.ensureStateDir();
-        try (Session.Lock ignored = Session.Lock.acquire(ctx.lockFile)) {
-            Session existing = Session.load(ctx.sessionFile);
-            if (existing.exists()) {
-                long pid = existing.lng("pid", 0);
-                if (pid > 0 && ProcessManager.aliveWithStart(pid, existing.str("pidStart", ""))) {
-                    Map<String, Object> extra = Json.map(
-                            "status", "already_running",
-                            "pid", pid,
-                            "layer", existing.str("layer", ""),
-                            "baseUrl", existing.str("baseUrl", ""),
-                            "nextAction", "use restart/stop, or apply for incremental changes");
-                    throw new LivenException(2, "liven session already running (pid " + pid + ")", extra);
-                }
-                ctx.sessionFile.delete();
+        Session existing = Session.load(ctx.sessionFile);
+        if (existing.exists()) {
+            long pid = existing.lng("pid", 0);
+            if (pid > 0 && ProcessManager.aliveWithStart(pid, existing.str("pidStart", ""))) {
+                Map<String, Object> extra = Json.map(
+                        "status", "already_running",
+                        "pid", pid,
+                        "layer", existing.str("layer", ""),
+                        "baseUrl", existing.str("baseUrl", ""),
+                        "nextAction", "use up (reuse), apply, restart, or stop");
+                throw new LivenException(2, "liven session already running (pid " + pid + ")", extra);
             }
-            ctx.detectStatic();
-            Map<String, Object> result = startInternal(ctx, opts, null, true);
-            return new Outcome(result, 0, null);
         }
+        Map<String, Object> starting = activeStartProgress(ctx);
+        if (starting != null && !opts.bool("internal-worker")) {
+            throw new LivenException(2, "liven session is already starting (worker pid " + starting.get("workerPid") + ")",
+                    Json.map("status", "already_starting", "workerPid", starting.get("workerPid"),
+                            "phase", starting.get("phase"), "progressFile", ctx.progressFile.getAbsolutePath(),
+                            "nextAction", "liven status --wait (or liven up to attach/reuse)"));
+        }
+        if (isDetached(opts)) return detachedStart(ctx, opts);
+        return startSync(ctx, opts);
+    }
+
+    private static Outcome up(ProjectContext ctx, Options opts) {
+        ctx.ensureStateDir();
+        Session existing = Session.load(ctx.sessionFile);
+        if (existing.exists()) {
+            long pid = existing.lng("pid", 0);
+            if (pid > 0 && ProcessManager.aliveWithStart(pid, existing.str("pidStart", ""))) {
+                Map<String, Object> out = new LinkedHashMap<String, Object>();
+                out.put("ok", true);
+                out.put("status", "running");
+                out.put("reused", true);
+                out.put("layer", existing.str("layer", ""));
+                out.put("pid", pid);
+                out.put("port", existing.integer("port", 0));
+                out.put("baseUrl", existing.str("baseUrl", ""));
+                out.put("contextPath", existing.str("contextPath", ""));
+                out.put("mainClass", existing.str("mainClass", ""));
+                out.put("dirty", existing.bool("dirty", false));
+                out.put("startedAt", existing.lng("startedAt", 0));
+                out.put("nextAction", "apply");
+                return new Outcome(out, 0, null);
+            }
+        }
+        Map<String, Object> starting = activeStartProgress(ctx);
+        if (starting != null) {
+            Map<String, Object> out = new LinkedHashMap<String, Object>();
+            out.put("ok", true);
+            out.put("status", "starting");
+            out.put("reused", true);
+            out.put("pid", starting.get("workerPid"));
+            out.put("phase", starting.get("phase"));
+            out.put("detail", starting.get("detail"));
+            out.put("elapsedMs", starting.get("elapsedMs"));
+            out.put("progressFile", ctx.progressFile.getAbsolutePath());
+            out.put("nextAction", "liven status --wait");
+            return new Outcome(out, 0, null);
+        }
+        if (isDetached(opts)) return detachedStart(ctx, opts);
+        return startSync(ctx, opts);
+    }
+
+    private static boolean isDetached(Options opts) {
+        return opts.bool("detach") || opts.bool("no-wait");
+    }
+
+    /** Returns live detached-start progress (status=starting and worker process still alive), else null. */
+    private static Map<String, Object> activeStartProgress(ProjectContext ctx) {
+        Map<String, Object> prog = readProgress(ctx);
+        if (prog == null || !"starting".equals(prog.get("status"))) return null;
+        long workerPid = prog.get("workerPid") instanceof Number ? ((Number) prog.get("workerPid")).longValue() : 0;
+        if (workerPid > 0 && ProcessManager.isAlive(workerPid)) return prog;
+        return null;
+    }
+
+    private static Outcome startSync(ProjectContext ctx, Options opts) {
+        ctx.ensureStateDir();
+        progressWrite(ctx, "starting", "preparing", "acquiring lock", null);
+        try {
+            try (Session.Lock ignored = Session.Lock.acquire(ctx.lockFile)) {
+                Session existing = Session.load(ctx.sessionFile);
+                if (existing.exists()) {
+                    long pid = existing.lng("pid", 0);
+                    if (pid > 0 && ProcessManager.aliveWithStart(pid, existing.str("pidStart", ""))) {
+                        Map<String, Object> extra = Json.map(
+                                "status", "already_running",
+                                "pid", pid,
+                                "layer", existing.str("layer", ""),
+                                "baseUrl", existing.str("baseUrl", ""),
+                                "nextAction", "use up (reuse), restart/stop, or apply for incremental changes");
+                        throw new LivenException(2, "liven session already running (pid " + pid + ")", extra);
+                    }
+                    ctx.sessionFile.delete();
+                }
+                ctx.detectStatic();
+                Map<String, Object> result = startInternal(ctx, opts, null, true);
+                progressWrite(ctx, "done", "started", "", Json.map(
+                        "pid", result.get("pid"), "layer", result.get("layer"),
+                        "port", result.get("port"), "baseUrl", result.get("baseUrl")));
+                return new Outcome(result, 0, null);
+            }
+        } catch (LivenException e) {
+            Map<String, Object> ex = new LinkedHashMap<String, Object>(e.extra);
+            progressWrite(ctx, "failed",
+                    e.extra.get("status") == null ? "error" : String.valueOf(e.extra.get("status")),
+                    e.getMessage(), ex);
+            throw e;
+        } catch (RuntimeException e) {
+            progressWrite(ctx, "failed", "internal_error", e.toString(), null);
+            throw e;
+        }
+    }
+
+    private static Outcome startWorker(ProjectContext ctx, Options opts) {
+        ctx.ensureStateDir();
+        try {
+            Outcome o = startSync(ctx, opts);
+            return o;
+        } catch (LivenException e) {
+            Map<String, Object> ex = new LinkedHashMap<String, Object>(e.extra);
+            progressWrite(ctx, "failed",
+                    e.extra.get("status") == null ? "error" : String.valueOf(e.extra.get("status")),
+                    e.getMessage(), ex);
+            throw e;
+        } catch (Throwable t) {
+            progressWrite(ctx, "failed", "internal_error", t.toString(), null);
+            if (t instanceof RuntimeException) throw (RuntimeException) t;
+            throw new RuntimeException(t);
+        }
+    }
+
+    private static Outcome detachedStart(ProjectContext ctx, Options opts) {
+        File jar = selfJar();
+        if (jar == null) {
+            throw new LivenException(2, "Cannot locate liven.jar for detach (set LIVEN_JAR)");
+        }
+        String javaExe = new File(System.getProperty("java.home", ""), "bin/" + (Util.WINDOWS ? "java.exe" : "java")).getAbsolutePath();
+        List<String> cmd = new ArrayList<String>();
+        cmd.add(javaExe);
+        cmd.add("-jar");
+        cmd.add(jar.getAbsolutePath());
+        cmd.add("__start-worker");
+        boolean skippedCommand = false;
+        for (String a : opts.rawArgs) {
+            if (!skippedCommand && !a.startsWith("--")) { skippedCommand = true; continue; }
+            if ("--detach".equals(a) || "--no-wait".equals(a) || "--internal-worker".equals(a)) continue;
+            cmd.add(a);
+        }
+        cmd.add("--project");
+        cmd.add(ctx.cfg.projectRoot.getAbsolutePath());
+        cmd.add("--internal-worker");
+        ctx.ensureStateDir();
+        File workerLog = new File(ctx.stateDir, "worker.log");
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.directory(ctx.cfg.projectRoot);
+        pb.redirectErrorStream(true);
+        pb.redirectOutput(workerLog);
+        progressWrite(ctx, "starting", "spawning", "spawning worker", null);
+        try {
+            Process p = pb.start();
+            long wpid = pidOf(p);
+            progressAttachWorker(ctx, wpid);
+            Map<String, Object> out = new LinkedHashMap<String, Object>();
+            out.put("ok", true);
+            out.put("status", "starting");
+            out.put("detached", true);
+            out.put("pid", wpid);
+            out.put("progressFile", ctx.progressFile.getAbsolutePath());
+            out.put("workerLog", workerLog.getAbsolutePath());
+            out.put("nextAction", "liven status --wait");
+            return new Outcome(out, 0, null);
+        } catch (IOException e) {
+            throw new LivenException(5, "Cannot spawn detached worker: " + e.getMessage());
+        }
+    }
+
+    /** Record worker pid without clobbering progress already advanced/completed by a fast worker. */
+    private static void progressAttachWorker(ProjectContext ctx, long workerPid) {
+        try {
+            Map<String, Object> cur = readProgress(ctx);
+            if (cur == null) {
+                progressWrite(ctx, "starting", "spawned", "worker pid=" + workerPid, Json.map("workerPid", workerPid));
+                return;
+            }
+            if (!"starting".equals(cur.get("status"))) return;
+            Map<String, Object> p = new LinkedHashMap<String, Object>(cur);
+            p.put("workerPid", workerPid);
+            long now = System.currentTimeMillis();
+            long startedAt = cur.get("startedAt") instanceof Number ? ((Number) cur.get("startedAt")).longValue() : now;
+            p.put("startedAt", startedAt);
+            p.put("updatedAt", now);
+            p.put("elapsedMs", Math.max(0, now - startedAt));
+            if ("spawning".equals(cur.get("phase")) || cur.get("phase") == null) {
+                p.put("phase", "spawned");
+                p.put("detail", "worker pid=" + workerPid);
+            }
+            Util.writeTextAtomic(ctx.progressFile, Json.stringify(p));
+        } catch (Exception ignored) {}
+    }
+
+    private static void progressWrite(ProjectContext ctx, String status, String phase, String detail, Map<String, Object> extra) {
+        try {
+            ctx.ensureStateDir();
+            Map<String, Object> p = new LinkedHashMap<String, Object>();
+            long now = System.currentTimeMillis();
+            long startedAt = now;
+            if (ctx.progressFile.isFile()) {
+                try {
+                    Map<String, Object> old = Json.asMap(Json.parse(Util.readText(ctx.progressFile)));
+                    if (old != null && "starting".equals(old.get("status"))
+                            && old.get("startedAt") instanceof Number) {
+                        startedAt = ((Number) old.get("startedAt")).longValue();
+                    }
+                    if (old != null && "starting".equals(old.get("status"))) {
+                        if (old.get("workerPid") != null) p.put("workerPid", old.get("workerPid"));
+                        if (old.get("appPid") != null) p.put("appPid", old.get("appPid"));
+                    }
+                } catch (Exception ignored) {}
+            }
+            p.put("startedAt", startedAt);
+            p.put("updatedAt", now);
+            p.put("elapsedMs", Math.max(0, now - startedAt));
+            if (extra != null) p.putAll(extra);
+            // Reserved fields win over arbitrary exception extras (which may carry a status like compile_error).
+            p.put("status", status);
+            p.put("phase", phase);
+            p.put("detail", detail == null ? "" : detail);
+            Util.writeTextAtomic(ctx.progressFile, Json.stringify(p));
+        } catch (Exception ignored) {}
+    }
+
+    private static void progressLog(ProjectContext ctx, String phase, String detail) {
+        progressWrite(ctx, "starting", phase, detail, null);
+        System.err.println("[liven] " + phase + (detail == null || detail.isEmpty() ? "" : ": " + detail));
+        System.err.flush();
+    }
+
+    private static Map<String, Object> readProgress(ProjectContext ctx) {
+        if (ctx.progressFile.isFile()) {
+            try {
+                Object o = Json.parse(Util.readText(ctx.progressFile));
+                if (o instanceof Map) return Json.asMap(o);
+            } catch (Exception ignored) {}
+        }
+        return null;
     }
 
     private static Outcome stop(ProjectContext ctx, Options opts) {
         ctx.ensureStateDir();
+        // 若正在 detached 启动中，worker 持有状态锁；先取消 worker/app，再走正常 stop。
+        Map<String, Object> early = readProgress(ctx);
+        if (early != null && "starting".equals(early.get("status"))) {
+            long workerPid = early.get("workerPid") instanceof Number ? ((Number) early.get("workerPid")).longValue() : 0;
+            long appPid = early.get("appPid") instanceof Number ? ((Number) early.get("appPid")).longValue() : 0;
+            if (workerPid > 0 && ProcessManager.isAlive(workerPid)) {
+                ProcessManager.killTree(workerPid, false);
+                if (!ProcessManager.waitExit(workerPid, 2000)) {
+                    ProcessManager.killTree(workerPid, true);
+                    ProcessManager.waitExit(workerPid, 2000);
+                }
+            }
+            if (appPid > 0 && ProcessManager.isAlive(appPid)) {
+                ProcessManager.killTree(appPid, false);
+                if (!ProcessManager.waitExit(appPid, 2000)) {
+                    ProcessManager.killTree(appPid, true);
+                    ProcessManager.waitExit(appPid, 2000);
+                }
+            }
+            Util.sleep(200);
+        }
         try (Session.Lock ignored = Session.Lock.acquire(ctx.lockFile)) {
             Session s = Session.load(ctx.sessionFile);
             Map<String, Object> out = new LinkedHashMap<String, Object>();
             if (!s.exists()) {
+                Map<String, Object> prog = readProgress(ctx);
+                if (prog != null && "starting".equals(prog.get("status"))) {
+                    long workerPid = prog.get("workerPid") instanceof Number ? ((Number) prog.get("workerPid")).longValue() : 0;
+                    long appPid = prog.get("appPid") instanceof Number ? ((Number) prog.get("appPid")).longValue() : 0;
+                    if (workerPid > 0 && ProcessManager.isAlive(workerPid)) {
+                        ProcessManager.killTree(workerPid, false);
+                        if (!ProcessManager.waitExit(workerPid, 2000)) {
+                            ProcessManager.killTree(workerPid, true);
+                            ProcessManager.waitExit(workerPid, 2000);
+                        }
+                    }
+                    if (appPid > 0 && ProcessManager.isAlive(appPid)) {
+                        ProcessManager.killTree(appPid, false);
+                        if (!ProcessManager.waitExit(appPid, 2000)) {
+                            ProcessManager.killTree(appPid, true);
+                            ProcessManager.waitExit(appPid, 2000);
+                        }
+                    }
+                    ctx.progressFile.delete();
+                }
+                // Clear stale progress records (done/failed/cancelled) so status reports not_started after stop.
+                ctx.progressFile.delete();
                 out.put("ok", true);
                 out.put("status", "stopped");
                 out.put("alreadyStopped", true);
@@ -161,10 +438,26 @@ public final class Liven {
     private static Map<String, Object> startInternal(ProjectContext ctx, Options opts, String forcedLayer, boolean buildFirst) {
         ctx.ensureStateDir();
         ProjectConfig cfg = ctx.cfg;
+        progressLog(ctx, "preparing", "detecting project");
         if (ctx.springBootVersion == null) ctx.detectStatic();
+
+        ctx.detectStatic();
+        int expectedPort = ctx.expectedPort();
+        if (expectedPort > 0 && ProcessManager.portOpen("127.0.0.1", expectedPort, 250)) {
+            Map<String, Object> owner = ProcessManager.portOwner(expectedPort);
+            String next = "stop the process using port " + expectedPort + " or start liven with --port <other>";
+            Map<String, Object> extra = Json.map(
+                    "status", "port_in_use",
+                    "port", expectedPort,
+                    "occupant", owner,
+                    "nextAction", next);
+            throw new LivenException(2, "Port " + expectedPort + " is already in use"
+                    + (owner == null ? "" : " (pid=" + owner.get("pid") + " name=" + owner.get("name") + ")"), extra);
+        }
 
         ProjectContext.BuildResult build = null;
         if (buildFirst) {
+            progressLog(ctx, "building", ctx.detectBuildTool() + " compile");
             build = ctx.build(true);
             if (!build.ok) {
                 Map<String, Object> extra = Json.map(
@@ -173,6 +466,7 @@ public final class Liven {
                         "exitCode", build.exit,
                         "buildCommand", build.command,
                         "buildOutput", build.output,
+                        "buildLog", build.logFile,
                         "nextAction", "fix compile errors, then run apply or start again");
                 throw new LivenException(3, "Compile failed (" + build.reason + ")", extra);
             }
@@ -283,6 +577,7 @@ public final class Liven {
     private static Map<String, Object> launchLayer(ProjectContext ctx, Options opts, String layer, String mainClass, Support.Evaluation ev) {
         ProjectConfig cfg = ctx.cfg;
         File publish = ctx.publishDir;
+        progressLog(ctx, "launching", "layer " + layer + ", publishing classes");
 
         // full sync of compiled output into isolated publish dir
         syncPublishFull(ctx);
@@ -395,8 +690,12 @@ public final class Liven {
             throw new StartFailure("process_launch_failed", "Cannot launch JVM: " + e.getMessage(), "");
         }
         long pid = pidOf(proc);
-        String pidStart = pid > 0 ? ProcessManager.startTime(pid) : "";
+        String pidStart = "";
         List<String> layerWarnings = new ArrayList<String>();
+        progressWrite(ctx, "starting", "waiting_ready", "pid=" + pid + ", waiting for startup signal",
+                Json.map("appPid", pid));
+        System.err.println("[liven] waiting_ready: pid=" + pid + ", waiting for startup signal");
+        System.err.flush();
 
         try {
             Ready ready = waitReady(ctx, proc, mainClassFile, layerWarnings, launchAt);
@@ -406,6 +705,7 @@ public final class Liven {
 
             Map<String, Object> canary = null;
             if ("L1".equals(layer)) {
+                progressLog(ctx, "canary", "verifying HotSwapAgent auto-reload");
                 canary = l1Canary(ctx, mainClass, mainClassFile);
                 if (!Boolean.TRUE.equals(canary.get("ok"))) {
                     throw new StartFailure(String.valueOf(canary.get("reason")),
@@ -419,6 +719,8 @@ public final class Liven {
                 canary = Json.map("ok", true, "evidence", "agent_status_ok", "detail", agent.get("detail"));
             }
 
+            // 部分运行时（如 WSL/Linux）在进程刚 spawn 时读到的启动时间与稳定后不同，保存会话前取稳定值。
+            pidStart = pid > 0 ? ProcessManager.startTime(pid) : "";
             // success: build + save session
             Map<String, Object> sessionData = new LinkedHashMap<String, Object>();
             sessionData.put("version", "1.0");
@@ -482,7 +784,7 @@ public final class Liven {
 
     private static void killStarted(Process proc, long pid, String pidStart, int port) {
         try { proc.destroy(); } catch (Throwable ignored) {}
-        if (pid > 0 && ProcessManager.aliveWithStart(pid, pidStart)) {
+        if (pid > 0 && ProcessManager.isAlive(pid)) {
             ProcessManager.killTree(pid, false);
             if (!ProcessManager.waitExit(pid, 2000)) {
                 ProcessManager.killTree(pid, true);
@@ -520,6 +822,7 @@ public final class Liven {
         String reason = "";
         String detail = "";
         int port;
+        String host = "127.0.0.1";
         String contextPath = "";
         List<String> notes = new ArrayList<String>();
 
@@ -528,7 +831,7 @@ public final class Liven {
             String cp = contextPath == null ? "" : contextPath;
             if (!cp.isEmpty() && !cp.startsWith("/")) cp = "/" + cp;
             if ("/".equals(cp)) cp = "";
-            return "http://127.0.0.1:" + port + cp;
+            return "http://" + host + ":" + port + cp;
         }
     }
 
@@ -553,7 +856,15 @@ public final class Liven {
 
         boolean ready = false;
         String evidence = "";
+        long nextReport = System.currentTimeMillis() + 5000;
         while (System.currentTimeMillis() < deadline) {
+            if (System.currentTimeMillis() >= nextReport) {
+                long elapsed = (System.currentTimeMillis() - launchAt) / 1000;
+                String last = lastLogLine(ctx);
+                progressLog(ctx, "waiting_ready", "elapsed=" + elapsed + "s"
+                        + (last.isEmpty() ? "" : ", last=" + Util.truncate(last, 160)));
+                nextReport = System.currentTimeMillis() + 5000;
+            }
             if (!proc.isAlive()) {
                 r.ok = false;
                 r.reason = "process_exited_before_ready";
@@ -615,6 +926,11 @@ public final class Liven {
         r.ok = true;
         r.port = port;
         r.contextPath = ctxPath;
+        // 某些 Linux/WSL 上的 JVM 默认只监听 IPv6；选一个实际可达的回环主机作为 baseUrl。
+        if (port > 0 && !ProcessManager.tcpConnect("127.0.0.1", port, 300)
+                && ProcessManager.tcpConnect("::1", port, 300)) {
+            r.host = "localhost";
+        }
         r.notes.add("readyEvidence=" + evidence);
         return r;
     }
@@ -811,7 +1127,7 @@ public final class Liven {
                                 "status", "applied", "category", "restart_performed"));
                         s.save();
                     }
-                    return new Outcome(out, 0, null);
+                    return finishApplyVerify(ctx, opts, out, 0);
                 } else {
                     Map<String, Object> out = new LinkedHashMap<String, Object>();
                     out.put("ok", false);
@@ -863,7 +1179,7 @@ public final class Liven {
                 out.put("ok", true);
                 out.put("status", "no_changes");
                 out.put("nextAction", "none");
-                return new Outcome(out, 0, null);
+                return finishApplyVerify(ctx, opts, out, 0);
             }
 
             boolean nonClassChange = false;
@@ -960,7 +1276,7 @@ public final class Liven {
                 s.put("lastApply", summary);
                 s.save();
             }
-            return new Outcome(applyResult, exit, null);
+            return finishApplyVerify(ctx, opts, applyResult, exit);
         }
     }
 
@@ -1260,13 +1576,67 @@ public final class Liven {
     // ------------------------------------------------------------------ status / logs / verify
 
     private static Outcome status(ProjectContext ctx, Options opts) {
+        boolean wait = opts.bool("wait");
+        int timeoutSec = opts.intValue("timeout", 0);
+        if (timeoutSec <= 0) timeoutSec = Math.max(30, ctx.cfg.startTimeoutSec + 15);
+        long deadline = System.currentTimeMillis() + timeoutSec * 1000L;
+        while (true) {
+            Map<String, Object> out = statusReport(ctx);
+            if (!wait) return new Outcome(out, 0, null);
+            String st = String.valueOf(out.get("status"));
+            if (!"starting".equals(st)) {
+                int exit = "start_failed".equals(st) ? 3 : 0;
+                return new Outcome(out, exit, null);
+            }
+            if (System.currentTimeMillis() >= deadline) {
+                out.put("waitTimedOut", true);
+                return new Outcome(out, 0, null);
+            }
+            Util.sleep(500);
+        }
+    }
+
+    private static Map<String, Object> statusReport(ProjectContext ctx) {
         Session s = Session.load(ctx.sessionFile);
         Map<String, Object> out = new LinkedHashMap<String, Object>();
         if (!s.exists()) {
+            Map<String, Object> p = readProgress(ctx);
+            if (p != null) {
+                String ps = String.valueOf(p.get("status") == null ? "" : p.get("status"));
+                long pstart = p.get("startedAt") instanceof Number ? ((Number) p.get("startedAt")).longValue() : 0;
+                long elapsed = pstart > 0 ? System.currentTimeMillis() - pstart : 0;
+                long wpid = p.get("workerPid") instanceof Number ? ((Number) p.get("workerPid")).longValue() : 0;
+                if ("starting".equals(ps)) {
+                    boolean alive = wpid <= 0 || ProcessManager.isAlive(wpid);
+                    out.put("ok", true);
+                    out.put("status", alive ? "starting" : "start_failed");
+                    out.put("running", false);
+                    out.put("phase", p.get("phase"));
+                    out.put("detail", p.get("detail"));
+                    out.put("elapsedMs", elapsed);
+                    if (wpid > 0) out.put("workerPid", wpid);
+                    out.put("progressFile", ctx.progressFile.getAbsolutePath());
+                    out.put("workerLog", new File(ctx.stateDir, "worker.log").getAbsolutePath());
+                    if (!alive) out.put("error", "start worker exited before publishing session; see workerLog");
+                    return out;
+                }
+                if ("failed".equals(ps)) {
+                    out.put("ok", false);
+                    out.put("status", "start_failed");
+                    out.put("running", false);
+                    out.put("phase", p.get("phase"));
+                    out.put("error", p.get("detail"));
+                    out.put("elapsedMs", elapsed);
+                    out.put("progressFile", ctx.progressFile.getAbsolutePath());
+                    out.put("workerLog", new File(ctx.stateDir, "worker.log").getAbsolutePath());
+                    return out;
+                }
+            }
             out.put("ok", true);
             out.put("status", "not_started");
             out.put("running", false);
-            return new Outcome(out, 0, null);
+            out.put("nextAction", "liven up");
+            return out;
         }
         long pid = s.lng("pid", 0);
         boolean alive = pid > 0 && ProcessManager.aliveWithStart(pid, s.str("pidStart", ""));
@@ -1285,13 +1655,15 @@ public final class Liven {
         out.put("startedAt", s.lng("startedAt", 0));
         out.put("lastApply", s.data.get("lastApply"));
         out.put("canary", s.data.get("canary"));
-        out.put("warnings", s.data.get("warnings"));
-        out.put("fallbacks", s.data.get("fallbacks"));
+        Object warnings = s.data.get("warnings");
+        if (warnings instanceof List && !((List<?>) warnings).isEmpty()) out.put("warnings", warnings);
+        Object fallbacks = s.data.get("fallbacks");
+        if (fallbacks instanceof List && !((List<?>) fallbacks).isEmpty()) out.put("fallbacks", fallbacks);
         if (alive && "L2".equals(s.str("layer", ""))) {
             try { out.put("agentStatus", AgentClient.status(ctx.agentHandshakeFile)); }
             catch (Exception e) { out.put("agentStatus", "ERR " + e.getMessage()); }
         }
-        return new Outcome(out, 0, null);
+        return out;
     }
 
     private static Outcome logs(ProjectContext ctx, Options opts) {
@@ -1305,6 +1677,8 @@ public final class Liven {
             long off = opts.has("from-start") ? 0 : Util.fileLength(f);
             Session s = Session.load(ctx.sessionFile);
             long pid = s.lng("pid", 0);
+            String pidStart = s.str("pidStart", "");
+            int deadChecks = 0;
             while (true) {
                 String chunk = Util.readFileFrom(f, off);
                 if (!chunk.isEmpty()) {
@@ -1312,8 +1686,13 @@ public final class Liven {
                     System.out.flush();
                     off += chunk.getBytes(StandardCharsets.UTF_8).length;
                 }
-                if (pid > 0 && !ProcessManager.aliveWithStart(pid, s.str("pidStart", ""))) break;
                 if (pid <= 0) break;
+                // Windows tasklist 探测可能偶发超时，连续多次确认进程不在才结束流
+                if (ProcessManager.aliveWithStart(pid, pidStart)) {
+                    deadChecks = 0;
+                } else if (++deadChecks >= 3) {
+                    break;
+                }
                 Util.sleep(250);
             }
             return new Outcome(null, 0, "");
@@ -1337,14 +1716,32 @@ public final class Liven {
 
     private static Outcome verify(ProjectContext ctx, Options opts) {
         Session s = Session.load(ctx.sessionFile);
-        List<Map<String, Object>> checks = new ArrayList<Map<String, Object>>();
         if (!s.exists()) {
             Map<String, Object> out = new LinkedHashMap<String, Object>();
             out.put("ok", false);
             out.put("status", "not_running");
-            out.put("checks", checks);
+            out.put("checks", new ArrayList<Object>());
+            out.put("nextAction", "liven up");
             return new Outcome(out, 3, null);
         }
+        Map<String, Object> vr = runVerify(ctx, s, opts);
+        Map<String, Object> out = new LinkedHashMap<String, Object>();
+        out.put("ok", vr.get("ok"));
+        out.put("status", Boolean.TRUE.equals(vr.get("ok")) ? "verified" : "verify_failed");
+        out.put("layer", vr.get("layer"));
+        out.put("pid", vr.get("pid"));
+        out.put("baseUrl", vr.get("baseUrl"));
+        out.put("checks", vr.get("checks"));
+        Object w = vr.get("warnings");
+        if (w instanceof List && !((List<?>) w).isEmpty()) out.put("warnings", w);
+        return new Outcome(out, Boolean.TRUE.equals(vr.get("ok")) ? 0 : 3, null);
+    }
+
+    /** Shared verification checks: process, port, reload agent, health/url+expect, and project verifyCommand. */
+    private static Map<String, Object> runVerify(ProjectContext ctx, Session s, Options opts) {
+        ProjectConfig cfg = ctx.cfg;
+        List<Map<String, Object>> checks = new ArrayList<Map<String, Object>>();
+        List<String> warnings = new ArrayList<String>();
         long pid = s.lng("pid", 0);
         boolean alive = pid > 0 && ProcessManager.aliveWithStart(pid, s.str("pidStart", ""));
         checks.add(Json.map("name", "process", "ok", alive, "detail", "pid=" + pid));
@@ -1369,41 +1766,390 @@ public final class Liven {
             checks.add(Json.map("name", "agent", "ok", ok, "detail", "HotSwapAgent startup marker"));
         }
         String healthUrl = s.str("healthUrl", "");
+        if ((healthUrl == null || healthUrl.isEmpty()) && cfg.healthUrl != null && !cfg.healthUrl.isEmpty()) healthUrl = cfg.healthUrl;
         if (healthUrl != null && !healthUrl.isEmpty()) {
             ProcessManager.HttpResult hr = ProcessManager.httpGet(healthUrl, 5000);
             boolean ok = hr.code >= 200 && hr.code < 400;
             checks.add(Json.map("name", "health", "ok", ok, "detail", "url=" + healthUrl + " code=" + hr.code
                     + (hr.error == null ? "" : " error=" + hr.error)));
         }
-        String url = opts.get("url", null);
-        String expect = opts.get("expect", null);
+        String url = opts.get("url", cfg.verifyUrl);
+        String expect = opts.get("expect", cfg.verifyExpect);
         if (url != null && !url.isEmpty()) {
             ProcessManager.HttpResult hr = ProcessManager.httpGet(url, 8000);
             boolean ok = hr.code >= 200 && hr.code < 400;
-            if (ok && expect != null && !hr.body.contains(expect)) ok = false;
+            if (ok && expect != null && !expect.isEmpty() && !hr.body.contains(expect)) ok = false;
             Map<String, Object> ch = Json.map("name", "http", "ok", ok, "detail", "url=" + url + " code=" + hr.code
-                    + " body=" + Util.truncate(hr.body, 200));
+                    + " body=" + Util.truncate(hr.body, 300));
+            if (expect != null && !expect.isEmpty()) ch.put("expect", expect);
             checks.add(ch);
         }
+        List<String> verifyCmd = Util.commandTokens(cfg.verifyCommand);
+        if (!verifyCmd.isEmpty()) {
+            Map<String, String> env = new LinkedHashMap<String, String>();
+            env.put("LIVEN_BASE_URL", s.str("baseUrl", ""));
+            env.put("LIVEN_PORT", String.valueOf(port));
+            env.put("LIVEN_PID", String.valueOf(pid));
+            env.put("LIVEN_LAYER", layer);
+            env.put("LIVEN_SESSION_FILE", ctx.sessionFile.getAbsolutePath());
+            env.put("LIVEN_APP_LOG", ctx.appLog.getAbsolutePath());
+            env.put("LIVEN_MODULE_DIR", cfg.moduleDir.getAbsolutePath());
+            int timeoutSec = Math.max(1, cfg.verifyTimeoutSec);
+            long t0 = System.currentTimeMillis();
+            Util.CommandResult r = Util.runWithShellIfNeeded(verifyCmd, cfg.moduleDir, env, timeoutSec * 1000L);
+            boolean ok = r.exit == 0 && r.finished;
+            Map<String, Object> ch = Json.map("name", "command", "ok", ok,
+                    "detail", "exit=" + r.exit + " ms=" + r.ms + " output=" + Util.truncate(r.output(), 500));
+            ch.put("command", r.commandLine);
+            checks.add(ch);
+        }
+        boolean behavior = (url != null && !url.isEmpty())
+                || (healthUrl != null && !healthUrl.isEmpty())
+                || !verifyCmd.isEmpty();
+        if (!behavior) warnings.add("no_behavior_check_configured (set verifyUrl/verifyExpect or verifyCommand)");
         boolean allOk = true;
         for (Map<String, Object> c : checks) if (!Boolean.TRUE.equals(c.get("ok"))) allOk = false;
         Map<String, Object> out = new LinkedHashMap<String, Object>();
         out.put("ok", allOk);
-        out.put("status", allOk ? "verified" : "verify_failed");
         out.put("layer", layer);
         out.put("pid", pid);
         out.put("baseUrl", s.str("baseUrl", ""));
         out.put("checks", checks);
-        return new Outcome(out, allOk ? 0 : 3, null);
+        if (!warnings.isEmpty()) out.put("warnings", warnings);
+        return out;
+    }
+
+    private static Outcome finishApplyVerify(ProjectContext ctx, Options opts, Map<String, Object> applyResult, int exit) {
+        if (!opts.bool("verify") || exit != 0) {
+            return new Outcome(applyResult, exit, null);
+        }
+        Session vs = Session.load(ctx.sessionFile);
+        Map<String, Object> vr = runVerify(ctx, vs, opts);
+        applyResult.put("verification", vr);
+        if (Boolean.TRUE.equals(vr.get("ok"))) {
+            applyResult.put("verified", true);
+            return new Outcome(applyResult, exit, null);
+        }
+        String prev = String.valueOf(applyResult.get("status"));
+        applyResult.put("applyStatus", prev);
+        applyResult.put("verified", false);
+        applyResult.put("ok", false);
+        applyResult.put("status", "verify_failed");
+        applyResult.put("exitCode", 3);
+        applyResult.put("nextAction", "inspect verification/logs, fix behavior, then run liven verify");
+        return new Outcome(applyResult, 3, null);
+    }
+
+    /** Compact doctor output: keep decision-relevant fields; full details need --verbose. */
+    @SuppressWarnings("unchecked")
+    private static void slimDoctor(Map<String, Object> report) {
+        Object comboObj = report.get("combo");
+        if (comboObj instanceof Map) {
+            Map<String, Object> combo = (Map<String, Object>) comboObj;
+            Map<String, Object> slim = new LinkedHashMap<String, Object>();
+            String[] keys = {"os", "buildTool", "projectJdkVersion", "projectJdkMajor", "jbrMajor",
+                    "jbrVersion", "hsaVersion", "springBootVersion", "module", "mainClass"};
+            for (String k : keys) if (combo.containsKey(k)) slim.put(k, combo.get(k));
+            report.put("combo", slim);
+        }
+        Object layersObj = report.get("layers");
+        if (layersObj instanceof Map) {
+            Map<String, Object> layers = (Map<String, Object>) layersObj;
+            for (Object v : layers.values()) {
+                if (v instanceof Map) {
+                    Map<String, Object> l = (Map<String, Object>) v;
+                    l.remove("capabilities");
+                    Object w = l.get("warnings");
+                    if (w instanceof List && ((List<?>) w).isEmpty()) l.remove("warnings");
+                }
+            }
+        }
+        Object w = report.get("warnings");
+        if (w instanceof List && ((List<?>) w).isEmpty()) report.remove("warnings");
+    }
+
+    private static Outcome maybeSlimStart(Outcome o, Options opts) {
+        if (o.json != null && !opts.bool("verbose")) slimStart(o.json);
+        return o;
+    }
+
+    /** Compact start/up/restart output; --verbose returns the full combo and capabilities. */
+    @SuppressWarnings("unchecked")
+    private static void slimStart(Map<String, Object> out) {
+        out.remove("capabilities");
+        Object comboObj = out.get("combo");
+        if (comboObj instanceof Map) {
+            Map<String, Object> combo = (Map<String, Object>) comboObj;
+            Map<String, Object> slim = new LinkedHashMap<String, Object>();
+            String[] keys = {"os", "buildTool", "projectJdkVersion", "projectJdkMajor", "jbrMajor",
+                    "jbrVersion", "hsaVersion", "springBootVersion", "module", "mainClass"};
+            for (String k : keys) if (combo.containsKey(k)) slim.put(k, combo.get(k));
+            out.put("combo", slim);
+        }
+        for (String k : new String[]{"warnings", "layerWarnings", "fallbacks", "notes"}) {
+            Object v = out.get(k);
+            if (v instanceof List && ((List<?>) v).isEmpty()) out.remove(k);
+        }
+    }
+
+    // ------------------------------------------------------------------ watch
+
+    @SuppressWarnings("unchecked")
+    private static Outcome watch(ProjectContext ctx, Options opts) {
+        Session s = Session.load(ctx.sessionFile);
+        if (!s.exists() || !ProcessManager.aliveWithStart(s.lng("pid", 0), s.str("pidStart", ""))) {
+            throw new LivenException(3, "No running session to watch", Json.map(
+                    "status", "not_running", "nextAction", "liven up"));
+        }
+        int interval = Math.max(100, opts.has("interval") ? opts.intValue("interval", 0)
+                : (opts.has("watch-interval") ? ctx.cfg.watchIntervalMs : ctx.cfg.watchIntervalMs));
+        int debounce = Math.max(0, opts.has("debounce") ? opts.intValue("debounce", 0)
+                : ctx.cfg.watchDebounceMs);
+        boolean once = opts.bool("once");
+        int maxApplies = opts.intValue("max-applies", 0);
+        List<String> roots = ctx.watchRoots();
+        if (roots.isEmpty()) {
+            throw new LivenException(2, "No watchable source roots found (set watchPaths in config)");
+        }
+        emitEvent(Json.map("event", "watch_started", "ok", true, "pid", s.lng("pid", 0),
+                "layer", s.str("layer", ""), "intervalMs", interval, "debounceMs", debounce,
+                "roots", roots, "files", watchSnapshot(roots).size()));
+        Map<String, String> snap = watchSnapshot(roots);
+        int applies = 0;
+        while (true) {
+            Session cur = Session.load(ctx.sessionFile);
+            if (!cur.exists() || !ProcessManager.aliveWithStart(cur.lng("pid", 0), cur.str("pidStart", ""))) {
+                emitEvent(Json.map("event", "watch_stopped", "ok", false, "reason", "session_stopped"));
+                return new Outcome(null, 3, "");
+            }
+            Map<String, String> latest = watchSnapshot(roots);
+            List<String> changed = diffSnapshots(snap, latest);
+            if (!changed.isEmpty()) {
+                // debounce: wait for the tree to settle so editors/build tools finish writing
+                if (debounce > 0) {
+                    Map<String, String> last = latest;
+                    for (int i = 0; i < 40; i++) {
+                        Util.sleep(debounce);
+                        latest = watchSnapshot(roots);
+                        if (latest.equals(last)) break;
+                        last = latest;
+                    }
+                }
+                changed = diffSnapshots(snap, latest);
+                snap = latest;
+                List<String> rel = new ArrayList<String>();
+                for (String c : changed) rel.add(Util.relative(ctx.cfg.projectRoot, new File(c)));
+                emitEvent(Json.map("event", "change", "count", rel.size(), "files", rel));
+                Map<String, Object> res;
+                int exit;
+                try {
+                    Outcome o = apply(ctx, opts);
+                    res = o.json == null ? new LinkedHashMap<String, Object>() : o.json;
+                    exit = o.exit;
+                } catch (LivenException e) {
+                    res = new LinkedHashMap<String, Object>(e.extra);
+                    res.put("ok", false);
+                    res.put("status", e.extra.get("status") == null ? "error" : e.extra.get("status"));
+                    res.put("error", e.getMessage());
+                    exit = e.exitCode;
+                }
+                applies++;
+                Map<String, Object> ev = new LinkedHashMap<String, Object>();
+                ev.put("event", "apply_result");
+                ev.put("ok", res.get("ok"));
+                ev.put("status", res.get("status"));
+                ev.put("exitCode", exit);
+                for (String k : new String[]{"layer", "confirmation", "category", "reason", "nextAction",
+                        "added", "modified", "deleted", "changedClasses", "verification", "error"}) {
+                    if (res.containsKey(k)) ev.put(k, res.get(k));
+                }
+                emitEvent(ev);
+                if (once) return new Outcome(null, exit, "");
+                if (maxApplies > 0 && applies >= maxApplies) return new Outcome(null, 0, "");
+            }
+            Util.sleep(interval);
+        }
+    }
+
+    private static void emitEvent(Map<String, Object> ev) {
+        System.out.println(Json.stringify(ev));
+        System.out.flush();
+    }
+
+    private static Map<String, String> watchSnapshot(List<String> roots) {
+        Map<String, String> out = new LinkedHashMap<String, String>();
+        for (String r : roots) {
+            File f = new File(r);
+            if (f.isFile()) {
+                out.put(f.getAbsolutePath(), f.length() + ":" + f.lastModified());
+            } else if (f.isDirectory()) {
+                walkWatch(f, out, 0);
+            }
+        }
+        return out;
+    }
+
+    private static void walkWatch(File dir, Map<String, String> out, int depth) {
+        if (depth > 16) return;
+        File[] kids = dir.listFiles();
+        if (kids == null) return;
+        java.util.Arrays.sort(kids, new java.util.Comparator<File>() {
+            public int compare(File a, File b) { return a.getName().compareTo(b.getName()); }
+        });
+        for (File k : kids) {
+            String n = k.getName();
+            if (k.isDirectory()) {
+                if ("target".equals(n) || "build".equals(n) || ".git".equals(n) || ".idea".equals(n)
+                        || "node_modules".equals(n) || "out".equals(n) || "bin".equals(n)) continue;
+                walkWatch(k, out, depth + 1);
+            } else if (k.isFile()) {
+                out.put(k.getAbsolutePath(), k.length() + ":" + k.lastModified());
+            }
+        }
+    }
+
+    private static List<String> diffSnapshots(Map<String, String> oldSnap, Map<String, String> newSnap) {
+        Set<String> changed = new LinkedHashSet<String>();
+        for (Map.Entry<String, String> e : newSnap.entrySet()) {
+            if (!e.getValue().equals(oldSnap.get(e.getKey()))) changed.add(e.getKey());
+        }
+        for (String k : oldSnap.keySet()) {
+            if (!newSnap.containsKey(k)) changed.add(k);
+        }
+        return new ArrayList<String>(changed);
+    }
+
+    // ------------------------------------------------------------------ config / init
+
+    private static Map<String, Object> configInfo(ProjectConfig cfg) {
+        Map<String, Object> out = new LinkedHashMap<String, Object>();
+        out.put("ok", true);
+        out.put("status", "config");
+        out.put("project", cfg.describe());
+        out.put("configFiles", new ArrayList<String>(cfg.configFiles));
+        Map<String, Object> eff = new LinkedHashMap<String, Object>();
+        eff.put("module", cfg.moduleRel);
+        eff.put("mainClass", cfg.mainClass);
+        eff.put("layer", cfg.layer);
+        eff.put("allowExperimental", cfg.allowExperimental);
+        eff.put("port", cfg.port);
+        eff.put("contextPath", cfg.contextPath);
+        eff.put("healthUrl", cfg.healthUrl);
+        eff.put("readyPattern", cfg.readyPattern);
+        eff.put("javaHome", cfg.javaHome);
+        eff.put("buildJavaHome", cfg.buildJavaHome);
+        eff.put("jbrHome", cfg.jbrHome);
+        eff.put("jbrMajor", cfg.jbrMajor);
+        eff.put("hsaJar", cfg.hsaJar);
+        eff.put("mavenExecutable", cfg.mavenExecutable);
+        eff.put("mavenArgs", cfg.mavenArgs);
+        eff.put("gradleExecutable", cfg.gradleExecutable);
+        eff.put("gradleArgs", cfg.gradleArgs);
+        eff.put("jvmArgs", cfg.jvmArgs);
+        eff.put("programArgs", cfg.programArgs);
+        eff.put("springProfiles", cfg.springProfiles);
+        eff.put("extraClasspath", cfg.extraClasspath);
+        eff.put("classRoots", cfg.classRoots);
+        eff.put("compileCommand", cfg.compileCommand);
+        eff.put("envKeys", new ArrayList<String>(cfg.env.keySet()));
+        eff.put("startTimeoutSec", cfg.startTimeoutSec);
+        eff.put("reloadTimeoutMs", cfg.reloadTimeoutMs);
+        eff.put("springReloadDelayMs", cfg.springReloadDelayMs);
+        eff.put("autoRestartOnUnsupported", cfg.autoRestartOnUnsupported);
+        eff.put("verifyUrl", cfg.verifyUrl);
+        eff.put("verifyExpect", cfg.verifyExpect);
+        eff.put("verifyCommand", cfg.verifyCommand);
+        eff.put("verifyTimeoutSec", cfg.verifyTimeoutSec);
+        eff.put("watchPaths", cfg.watchPaths);
+        eff.put("watchIntervalMs", cfg.watchIntervalMs);
+        eff.put("watchDebounceMs", cfg.watchDebounceMs);
+        out.put("effective", eff);
+        return out;
+    }
+
+    private static Outcome init(ProjectContext ctx, Options opts) {
+        File root = ctx.cfg.projectRoot;
+        File target = new File(root, ".liven.json");
+        boolean force = opts.bool("force");
+        if (target.isFile() && !force) {
+            Map<String, Object> out = Json.map("ok", true, "status", "already_exists",
+                    "path", target.getAbsolutePath(), "nextAction", "edit .liven.json or run liven doctor");
+            return new Outcome(out, 0, null);
+        }
+        if (new File(root, ".hotdev.json").isFile() && !force && !target.isFile()) {
+            Map<String, Object> out = Json.map("ok", true, "status", "legacy_config_present",
+                    "path", new File(root, ".hotdev.json").getAbsolutePath(),
+                    "nextAction", "liven reads .hotdev.json; rename to .liven.json when convenient");
+            return new Outcome(out, 0, null);
+        }
+        String moduleRel = ctx.cfg.moduleRel;
+        // Heuristic module detection: direct child build modules containing a Spring Boot/main class.
+        if (moduleRel == null || moduleRel.isEmpty()) {
+            List<String> candidates = new ArrayList<String>();
+            File[] kids = root.listFiles();
+            if (kids != null) {
+                for (File k : kids) {
+                    if (!k.isDirectory()) continue;
+                    if (!new File(k, "pom.xml").isFile() && !new File(k, "build.gradle").isFile()
+                            && !new File(k, "build.gradle.kts").isFile()) continue;
+                    if (hasMainSource(new File(k, "src/main/java"))) candidates.add(k.getName());
+                }
+            }
+            if (candidates.size() == 1) moduleRel = candidates.get(0);
+        }
+        ProjectConfig probeCfg = new ProjectConfig();
+        probeCfg.projectRoot = root;
+        probeCfg.moduleRel = moduleRel == null ? "" : moduleRel;
+        probeCfg.moduleDir = probeCfg.moduleRel.isEmpty() ? root : new File(root, probeCfg.moduleRel);
+        ProjectContext probe = new ProjectContext(probeCfg);
+        try { probe.detectStatic(); } catch (Exception ignored) {}
+        String mainClass = null;
+        try { mainClass = probe.mainClass(); } catch (Exception ignored) {}
+
+        Map<String, Object> conf = new LinkedHashMap<String, Object>();
+        if (moduleRel != null && !moduleRel.isEmpty()) conf.put("module", moduleRel);
+        if (mainClass != null && !mainClass.isEmpty()) conf.put("mainClass", mainClass);
+        conf.put("layer", "auto");
+        try {
+            Util.writeTextAtomic(target, Json.stringify(conf) + "\n");
+        } catch (IOException e) {
+            throw new LivenException(5, "Cannot write " + target + ": " + e.getMessage());
+        }
+        Map<String, Object> out = Json.map("ok", true, "status", "created",
+                "path", target.getAbsolutePath(), "config", conf,
+                "nextAction", "review .liven.json, then run liven doctor && liven up");
+        return new Outcome(out, 0, null);
+    }
+
+    private static boolean hasMainSource(File srcRoot) {
+        if (srcRoot == null || !srcRoot.isDirectory()) return false;
+        List<File> files = Util.listFilesRecursive(srcRoot);
+        for (File f : files) {
+            if (!f.getName().endsWith(".java")) continue;
+            try {
+                String s = Util.readText(f);
+                if (s.contains("@SpringBootApplication") || s.contains("static void main(")) return true;
+            } catch (IOException ignored) {}
+        }
+        return false;
     }
 
     // ------------------------------------------------------------------ setup
+
+    private static final String HSA_PINNED_VERSION = "2.0.5";
+    private static final String HSA_DOWNLOAD_URL =
+            "https://repo1.maven.org/maven2/org/hotswapagent/hotswap-agent/2.0.5/hotswap-agent-2.0.5.jar";
+    private static final String HSA_PINNED_SHA256 =
+            "85c1e1bea360303dabbc66e4a75e2de7630da5db401edbf3aaddb200bf970f77";
 
     private static Outcome setup(ProjectConfig cfg, Options opts) {
         File home = Util.livenHome().toFile();
         ProjectContext ctx = new ProjectContext(cfg);
         Map<String, Object> out = new LinkedHashMap<String, Object>();
-        boolean didInstall = false;
+        List<String> actions = new ArrayList<String>();
+        List<String> warnings = new ArrayList<String>();
+        boolean force = opts.bool("force");
+        boolean offline = opts.bool("offline") || opts.bool("no-download");
 
         String jbrInstall = null;
         String hsaInstall = null;
@@ -1422,10 +2168,60 @@ public final class Liven {
                 throw new LivenException(5, "Cannot install HSA jar: " + e.getMessage());
             }
             hsaInstall = dst.getAbsolutePath();
-            didInstall = true;
-            out.put("installedHsa", Json.map("path", hsaInstall, "version", ver, "sha256", Util.fileSha(dst)));
+            actions.add("installed_hsa:" + ver);
+            Map<String, Object> ih = Json.map("path", hsaInstall, "version", ver, "sha256", Util.fileSha(dst));
+            String sha = Util.fileSha(dst);
+            if (!HSA_PINNED_SHA256.equals(sha)) ih.put("warning", "sha256 differs from pinned HotSwapAgent " + HSA_PINNED_VERSION);
+            out.put("installedHsa", ih);
         }
 
+        // Auto-download pinned HotSwapAgent 2.0.5 when missing or invalid; verify SHA-256 before installing.
+        File pinnedDir = new File(home, "tools/hsa/" + HSA_PINNED_VERSION);
+        File pinnedJar = new File(pinnedDir, "hotswap-agent.jar");
+        boolean pinnedValid = pinnedJar.isFile() && HSA_PINNED_SHA256.equals(Util.fileSha(pinnedJar));
+        if (!offline && (force || !pinnedValid)) {
+            if (!pinnedDir.mkdirs() && !pinnedDir.isDirectory()) throw new LivenException(5, "Cannot create " + pinnedDir);
+            Util.DownloadResult dr = Util.httpDownload(HSA_DOWNLOAD_URL, 30000, 32 * 1024 * 1024);
+            if (!dr.ok) {
+                if (pinnedJar.isFile() && !force) {
+                    warnings.add("hsa_download_failed_using_existing:" + dr.error);
+                } else {
+                    throw new LivenException(3, "Failed to download HotSwapAgent " + HSA_PINNED_VERSION + ": " + dr.error,
+                            Json.map("status", "hsa_download_failed", "url", HSA_DOWNLOAD_URL, "error", dr.error,
+                                    "nextAction", "check network or run liven setup --hsa-jar <hotswap-agent.jar>"));
+                }
+            } else {
+                String sha = Util.sha256Hex(dr.bytes);
+                if (!HSA_PINNED_SHA256.equals(sha)) {
+                    throw new LivenException(3, "Downloaded HotSwapAgent sha256 mismatch: " + sha,
+                            Json.map("status", "hsa_checksum_failed", "url", HSA_DOWNLOAD_URL,
+                                    "expectedSha256", HSA_PINNED_SHA256, "actualSha256", sha));
+                }
+                File tmp = new File(pinnedDir, "hotswap-agent.jar.tmp");
+                try {
+                    Util.writeBytes(tmp, dr.bytes);
+                    try {
+                        java.nio.file.Files.move(tmp.toPath(), pinnedJar.toPath(),
+                                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                                java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                    } catch (Exception e) {
+                        java.nio.file.Files.move(tmp.toPath(), pinnedJar.toPath(),
+                                java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    }
+                } catch (IOException e) {
+                    throw new LivenException(5, "Cannot write HSA jar: " + e.getMessage());
+                }
+                actions.add("downloaded_hsa:" + HSA_PINNED_VERSION);
+                hsaInstall = pinnedJar.getAbsolutePath();
+                out.put("downloadedHsa", Json.map("path", hsaInstall, "version", HSA_PINNED_VERSION,
+                        "sha256", HSA_PINNED_SHA256, "url", HSA_DOWNLOAD_URL));
+            }
+        } else if (!pinnedValid) {
+            if (offline) warnings.add("hsa_missing_offline (provide --hsa-jar <path> or run setup online)");
+            else if (pinnedJar.isFile()) warnings.add("hsa_sha256_mismatch (run setup --force to redownload)");
+        }
+
+        // Explicit JBR registration (validates strictly).
         if (opts.has("jbr-home")) {
             File srcHome = new File(opts.get("jbr-home", ""));
             ProjectContext.JavaInfo ji = ctx.inspectJava(srcHome);
@@ -1445,26 +2241,72 @@ public final class Liven {
                 }
             }
             jbrInstall = canonSrc;
-            didInstall = true;
-            out.put("installedJbr", Json.map("major", ji.major, "version", ji.version, "home", canonSrc, "pointer", targetDir.getAbsolutePath()));
-            // if an HSA jar is available, make sure JBR's fatjar slot exists
-            File slot = new File(canonSrc, "lib/hotswap/hotswap-agent.jar");
-            File sourceHsa = new File(ctx.resolveHsaJar());
-            if (!slot.isFile() && sourceHsa.isFile()) {
-                try {
-                    Util.writeBytes(slot, Util.readBytes(sourceHsa));
-                    out.put("installedHsaToJbr", slot.getAbsolutePath());
-                } catch (IOException e) {
-                    out.put("warnHsaToJbr", "cannot copy HSA jar to " + slot + ": " + e.getMessage());
+            actions.add("registered_jbr:" + ji.major);
+            out.put("installedJbr", Json.map("major", ji.major, "version", ji.version, "home", canonSrc,
+                    "pointer", targetDir.getAbsolutePath()));
+        }
+
+        // Auto-discover local JBRs (managed pointers, config/env, PATH, common JetBrains locations).
+        for (File cand : discoverJbrCandidates(ctx)) {
+            ProjectContext.JavaInfo ji = ctx.inspectJava(cand);
+            if (ji.exe == null || !ji.isJbr || !ji.enhancedRedefinition || ji.major < 17) continue;
+            File targetDir = new File(home, "tools/jbr/" + ji.major);
+            File ptr = new File(targetDir, "path.txt");
+            String canonSrc = Util.canonicalPath(cand);
+            String existing = "";
+            if (ptr.isFile()) {
+                try { existing = Util.readText(ptr).trim(); } catch (IOException ignored) {}
+            }
+            boolean existingValid = false;
+            if (!existing.isEmpty()) {
+                ProjectContext.JavaInfo ej = ctx.inspectJava(new File(existing));
+                existingValid = ej.exe != null && ej.isJbr && ej.enhancedRedefinition && ej.major == ji.major;
+            }
+            if (existingValid) continue;
+            if (!targetDir.mkdirs() && !targetDir.isDirectory()) continue;
+            try {
+                Util.writeText(ptr, canonSrc + "\n");
+                actions.add("discovered_jbr:" + ji.major);
+                out.put("discoveredJbr" + ji.major, Json.map("major", ji.major, "version", ji.version, "home", canonSrc));
+            } catch (IOException e) {
+                warnings.add("cannot_write_jbr_pointer:" + ptr + ":" + e.getMessage());
+            }
+        }
+
+        // Ensure each registered JBR has the HotSwapAgent fatjar slot (copy from installed pinned jar when needed).
+        File toolsHsa = pinnedJar.isFile() ? pinnedJar : new File(home, "tools/hsa/" + ctx.cfg.hsaVersion + "/hotswap-agent.jar");
+        File jbrRoot = new File(home, "tools/jbr");
+        File[] jbrKids = jbrRoot.listFiles();
+        if (jbrKids != null && toolsHsa.isFile()) {
+            for (File d : jbrKids) {
+                if (!d.isDirectory()) continue;
+                File ptr = new File(d, "path.txt");
+                String target = d.getAbsolutePath();
+                if (ptr.isFile()) {
+                    try { target = Util.readText(ptr).trim(); } catch (IOException ignored) {}
+                }
+                File slot = new File(new File(target), "lib/hotswap/hotswap-agent.jar");
+                if (!slot.isFile() || !Util.fileSha(slot).equals(Util.fileSha(toolsHsa))) {
+                    try {
+                        File parent = slot.getParentFile();
+                        if (parent != null && (parent.isDirectory() || parent.mkdirs())) {
+                            Util.writeBytes(slot, Util.readBytes(toolsHsa));
+                            actions.add("installed_hsa_to_jbr:" + d.getName());
+                            out.put("installedHsaToJbr", slot.getAbsolutePath());
+                        }
+                    } catch (IOException e) {
+                        warnings.add("cannot_copy_hsa_to_jbr:" + slot + ":" + e.getMessage());
+                    }
                 }
             }
         }
 
         // report current installs
         List<Map<String, Object>> jbrList = new ArrayList<Map<String, Object>>();
-        File jbrRoot = new File(home, "tools/jbr");
-        File[] jbrKids = jbrRoot.listFiles();
         if (jbrKids != null) {
+            java.util.Arrays.sort(jbrKids, new java.util.Comparator<File>() {
+                public int compare(File a, File b) { return a.getName().compareTo(b.getName()); }
+            });
             for (File d : jbrKids) {
                 if (!d.isDirectory()) continue;
                 File ptr = new File(d, "path.txt");
@@ -1481,6 +2323,9 @@ public final class Liven {
         File hsaRoot = new File(home, "tools/hsa");
         File[] hsaKids = hsaRoot.listFiles();
         if (hsaKids != null) {
+            java.util.Arrays.sort(hsaKids, new java.util.Comparator<File>() {
+                public int compare(File a, File b) { return a.getName().compareTo(b.getName()); }
+            });
             for (File d : hsaKids) {
                 File jar = new File(d, "hotswap-agent.jar");
                 if (jar.isFile()) {
@@ -1490,11 +2335,105 @@ public final class Liven {
             }
         }
         out.put("ok", true);
-        out.put("status", didInstall ? "installed" : "setup");
+        out.put("status", actions.isEmpty() ? "up_to_date" : "installed");
+        out.put("actions", actions);
+        if (!warnings.isEmpty()) out.put("warnings", warnings);
         out.put("livenHome", home.getAbsolutePath());
         out.put("tools", Json.map("jbr", jbrList, "hsa", hsaList));
-        out.put("usage", "liven setup --jbr-home <JBR dir> [--hsa-jar <hotswap-agent.jar>]");
+        out.put("usage", "liven setup [--offline] [--force] [--jbr-home <JBR dir>] [--hsa-jar <hotswap-agent.jar>]");
         return new Outcome(out, 0, null);
+    }
+
+    private static List<File> discoverJbrCandidates(ProjectContext ctx) {
+        List<String> paths = new ArrayList<String>();
+        java.util.LinkedHashSet<String> seen = new java.util.LinkedHashSet<String>();
+        // Registered pointers first.
+        File root = new File(Util.livenHome().toFile(), "tools/jbr");
+        File[] kids = root.listFiles();
+        if (kids != null) {
+            for (File d : kids) {
+                File ptr = new File(d, "path.txt");
+                if (ptr.isFile()) {
+                    try { paths.add(Util.readText(ptr).trim()); } catch (IOException ignored) {}
+                }
+            }
+        }
+        addPath(paths, ctx.cfg.jbrHome);
+        addPath(paths, Util.env("LIVEN_JBR_HOME"));
+        addPath(paths, Util.env("JAVA_HOME"));
+        String javaOnPath = Util.which("java");
+        if (javaOnPath != null) {
+            File jf = new File(javaOnPath).getAbsoluteFile();
+            File bin = jf.getParentFile();
+            if (bin != null && bin.getParentFile() != null) addPath(paths, bin.getParentFile().getAbsolutePath());
+        }
+        String pf = Util.env("ProgramFiles");
+        String pf86 = Util.env("ProgramFiles(x86)");
+        String local = Util.env("LOCALAPPDATA");
+        if (pf != null) {
+            addGlobJbr(paths, new File(pf, "JetBrains"));
+            addGlobJbr(paths, new File(pf, "Android/Android Studio"));
+        }
+        if (pf86 != null) addGlobJbr(paths, new File(pf86, "JetBrains"));
+        if (local != null) {
+            addGlobJbr(paths, new File(local, "JetBrains"));
+            addGlobJbr(paths, new File(local, "Programs"));
+            addGlobJbr(paths, new File(local, "JetBrains/Toolbox/apps"));
+        }
+        // macOS/Linux conventional locations.
+        File apps = new File("/Applications");
+        File[] appKids = apps.listFiles();
+        if (appKids != null) {
+            for (File a : appKids) {
+                if (a.isDirectory() && a.getName().endsWith(".app")) {
+                    addPath(paths, new File(a, "Contents/jbr/Contents/Home").getAbsolutePath());
+                }
+            }
+        }
+        String userHome = System.getProperty("user.home", "");
+        File jdks = new File(userHome, ".jdks");
+        File[] jdkKids = jdks.listFiles();
+        if (jdkKids != null) for (File d : jdkKids) if (d.isDirectory()) addPath(paths, d.getAbsolutePath());
+        File localShare = new File(userHome, ".local/share/JetBrains");
+        File[] lsKids = localShare.listFiles();
+        if (lsKids != null) for (File d : lsKids) if (d.isDirectory()) addPath(paths, new File(d, "jbr").getAbsolutePath());
+        File[] optKids = new File("/opt").listFiles();
+        if (optKids != null) for (File d : optKids) if (d.isDirectory()) addPath(paths, new File(d, "jbr").getAbsolutePath());
+
+        List<File> out = new ArrayList<File>();
+        for (String p : paths) {
+            if (p == null || p.trim().isEmpty()) continue;
+            File f = new File(p.trim());
+            if (!f.isDirectory()) continue;
+            String canon = Util.canonicalPath(f);
+            if (seen.add(canon)) out.add(f.getAbsoluteFile());
+        }
+        return out;
+    }
+
+    private static void addPath(List<String> paths, String p) {
+        if (p != null && !p.trim().isEmpty()) paths.add(p.trim());
+    }
+
+    private static void addGlobJbr(List<String> paths, File parent) {
+        File[] kids = parent.listFiles();
+        if (kids == null) return;
+        for (File d : kids) {
+            if (!d.isDirectory()) continue;
+            addPath(paths, new File(d, "jbr").getAbsolutePath());
+            if ("apps".equals(parent.getName())) {
+                // JetBrains Toolbox: apps/<product>/<channel>/<build>/jbr
+                File[] channels = d.listFiles();
+                if (channels != null) {
+                    for (File ch : channels) {
+                        if (!ch.isDirectory()) continue;
+                        File[] builds = ch.listFiles();
+                        if (builds == null) continue;
+                        for (File b : builds) if (b.isDirectory()) addPath(paths, new File(b, "jbr").getAbsolutePath());
+                    }
+                }
+            }
+        }
     }
 
     private static String jarVersion(File jar) {
@@ -1558,6 +2497,22 @@ public final class Liven {
         } catch (IOException e) {
             return "";
         }
+    }
+
+    private static String lastLogLine(ProjectContext ctx) {
+        String app = readAll(ctx.appLog);
+        List<String> lines = Util.splitLines(app);
+        for (int i = lines.size() - 1; i >= 0; i--) {
+            String l = lines.get(i).trim();
+            if (!l.isEmpty()) return l;
+        }
+        String err = readAll(ctx.appErrLog);
+        lines = Util.splitLines(err);
+        for (int i = lines.size() - 1; i >= 0; i--) {
+            String l = lines.get(i).trim();
+            if (!l.isEmpty()) return l;
+        }
+        return "";
     }
 
     private static String tailLogs(ProjectContext ctx, int maxChars) {

@@ -48,6 +48,23 @@ public final class AgentClient {
         }
     }
 
+    private static Socket connect(int port) throws Exception {
+        Exception last = null;
+        String[] hosts = {"127.0.0.1", "::1"};
+        for (String host : hosts) {
+            Socket s = new Socket();
+            try {
+                s.connect(new InetSocketAddress(host, port), 3000);
+                return s;
+            } catch (Exception e) {
+                last = e;
+                try { s.close(); } catch (Exception ignored) {}
+            }
+        }
+        if (last != null) throw last;
+        throw new java.io.IOException("cannot connect to agent on loopback port " + port);
+    }
+
     private static Properties readHandshake(File f) {
         if (f == null || !f.isFile()) throw new LivenException(5, "Agent handshake not found: " + f);
         try {
@@ -65,9 +82,9 @@ public final class AgentClient {
         String port = p.getProperty("port");
         String token = p.getProperty("token");
         if (port == null || token == null) throw new LivenException(5, "Invalid agent handshake file: " + handshakeFile);
-        Socket s = new Socket();
+        Socket s = null;
         try {
-            s.connect(new InetSocketAddress("127.0.0.1", Integer.parseInt(port)), 3000);
+            s = connect(Integer.parseInt(port));
             s.setSoTimeout(5000);
             BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
             BufferedWriter out = new BufferedWriter(new OutputStreamWriter(s.getOutputStream(), StandardCharsets.UTF_8));
@@ -93,9 +110,9 @@ public final class AgentClient {
         String token = p.getProperty("token");
         if (port == null || token == null) throw new LivenException(5, "Invalid agent handshake file: " + handshakeFile);
         List<ApplyOutcome> outList = new ArrayList<ApplyOutcome>();
-        Socket s = new Socket();
+        Socket s = null;
         try {
-            s.connect(new InetSocketAddress("127.0.0.1", Integer.parseInt(port)), 3000);
+            s = connect(Integer.parseInt(port));
             s.setSoTimeout(30000);
             BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
             BufferedWriter out = new BufferedWriter(new OutputStreamWriter(s.getOutputStream(), StandardCharsets.UTF_8));

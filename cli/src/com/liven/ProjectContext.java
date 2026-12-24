@@ -6,10 +6,12 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.jar.JarFile;
 import java.util.jar.Manifest;
 import java.util.regex.Matcher;
@@ -29,6 +31,8 @@ public final class ProjectContext {
     public final File agentConfigFile;
     public final File agentHandshakeFile;
     public final File initGradleFile;
+    public final File progressFile;
+    public final File buildLog;
 
     private String buildTool;
     public String springBootVersion;
@@ -59,6 +63,8 @@ public final class ProjectContext {
         this.agentConfigFile = new File(stateDir, "agent-config.properties");
         this.agentHandshakeFile = new File(stateDir, "agent-handshake.properties");
         this.initGradleFile = new File(stateDir, "liven.init.gradle");
+        this.progressFile = new File(stateDir, "progress.json");
+        this.buildLog = new File(stateDir, "build.log");
     }
 
     public void ensureStateDir() {
@@ -137,13 +143,25 @@ public final class ProjectContext {
             File g = new File(cfg.moduleDir, "build.gradle");
             if (!g.isFile()) g = new File(cfg.moduleDir, "build.gradle.kts");
             if (g.isFile()) {
-                String t = Util.readText(g);
-                Matcher m = Pattern.compile("org\\.springframework\\.boot[^\\n]*?(?:version\\s*['\"]([^'\"]+)['\"]|id\\s*['\"]org\\.springframework\\.boot['\"]\\s*version\\s*['\"]([^'\"]+)['\"])").matcher(t);
-                if (m.find()) return m.group(1) != null ? m.group(1) : m.group(2);
-                m = Pattern.compile("spring-boot-dependencies:([0-9][^'\"\\s)]*)").matcher(t);
-                if (m.find()) return m.group(1);
+                String v = bootVersionFromGradle(Util.readText(g));
+                if (v != null) return v;
+            }
+            File rootG = new File(cfg.projectRoot, "build.gradle");
+            if (!rootG.isFile()) rootG = new File(cfg.projectRoot, "build.gradle.kts");
+            if (rootG.isFile() && !rootG.equals(g)) {
+                String v = bootVersionFromGradle(Util.readText(rootG));
+                if (v != null) return v;
             }
         } catch (Exception ignored) {}
+        return null;
+    }
+
+    private static String bootVersionFromGradle(String t) {
+        if (t == null) return null;
+        Matcher m = Pattern.compile("org\\.springframework\\.boot[^\\n]*?(?:version\\s*['\"]([^'\"]+)['\"]|id\\s*['\"]org\\.springframework\\.boot['\"]\\s*version\\s*['\"]([^'\"]+)['\"])").matcher(t);
+        if (m.find()) return m.group(1) != null ? m.group(1) : m.group(2);
+        m = Pattern.compile("spring-boot-dependencies:([0-9][^'\"\\s)]*)").matcher(t);
+        if (m.find()) return m.group(1);
         return null;
     }
 
@@ -253,6 +271,14 @@ public final class ProjectContext {
         return propertiesPort;
     }
 
+    /** Best-effort effective port before startup (Spring Boot defaults to 8080 when not configured). */
+    public int expectedPort() {
+        int p = port();
+        if (p > 0) return p;
+        if (springBootMajor > 0) return 8080;
+        return 0;
+    }
+
     public String contextPath() {
         if (cfg.contextPath != null) return cfg.contextPath;
         return propertiesContextPath == null ? "" : propertiesContextPath;
@@ -271,9 +297,7 @@ public final class ProjectContext {
                 out.add(new File(cfg.moduleDir, "target/classes").getAbsolutePath());
             }
         } else {
-            out.add(new File(cfg.moduleDir, "build/classes/java/main").getAbsolutePath());
-            out.add(new File(cfg.moduleDir, "build/classes/kotlin/main").getAbsolutePath());
-            out.add(new File(cfg.moduleDir, "build/resources/main").getAbsolutePath());
+            out.addAll(gradleClassRoots());
         }
         return out;
     }
@@ -481,6 +505,7 @@ public final class ProjectContext {
         public String command = "";
         public long ms;
         public String reason = "";
+        public String logFile = "";
     }
 
     public String resolveMavenExecutable() {
@@ -488,6 +513,12 @@ public final class ProjectContext {
             String w = Util.which(cfg.mavenExecutable);
             return w != null ? w : cfg.mavenExecutable;
         }
+        // Prefer the project's Maven wrapper (committable, pins the Maven version).
+        String wrapperName = Util.WINDOWS ? "mvnw.cmd" : "mvnw";
+        File wrapper = new File(cfg.projectRoot, wrapperName);
+        if (!wrapper.isFile() && !Util.WINDOWS) wrapper = new File(cfg.projectRoot, "mvnw");
+        if (!wrapper.isFile()) wrapper = new File(cfg.moduleDir, wrapperName);
+        if (wrapper.isFile()) return wrapper.getAbsolutePath();
         String mh = Util.env("MAVEN_HOME");
         if (mh == null) mh = Util.env("M2_HOME");
         if (mh != null) {
@@ -505,8 +536,12 @@ public final class ProjectContext {
             return w != null ? w : cfg.gradleExecutable;
         }
         String wrapper = Util.WINDOWS ? "gradlew.bat" : "gradlew";
-        File f = new File(cfg.moduleDir, wrapper);
-        if (!f.isFile()) f = new File(cfg.projectRoot, wrapper);
+        File f = new File(cfg.projectRoot, wrapper);
+        if (!f.isFile()) f = new File(cfg.moduleDir, wrapper);
+        if (!Util.WINDOWS && !f.isFile()) {
+            File alt = new File(cfg.projectRoot, "gradlew");
+            if (alt.isFile()) f = alt;
+        }
         if (f.isFile()) return f.getAbsolutePath();
         return Util.which("gradle");
     }
@@ -526,11 +561,49 @@ public final class ProjectContext {
         ensureStateDir();
         String tool = detectBuildTool();
         BuildResult res = new BuildResult();
+        if (!cfg.compileCommand.isEmpty()) return buildCustom(needClasspath, res);
         if ("maven".equals(tool)) return buildMaven(needClasspath, res);
         if ("gradle".equals(tool)) return buildGradle(needClasspath, res);
         res.ok = false;
         res.reason = "no_build_tool";
         res.output = "No pom.xml or build.gradle/build.gradle.kts found in " + cfg.moduleDir;
+        return res;
+    }
+
+    private BuildResult buildCustom(boolean needClasspath, BuildResult res) {
+        List<String> cmd = Util.commandTokens(cfg.compileCommand);
+        if (cmd.isEmpty()) {
+            res.ok = false; res.reason = "compile_command_empty"; res.output = "compileCommand is empty";
+            return res;
+        }
+        Map<String, String> env = new LinkedHashMap<String, String>();
+        JavaInfo ji = buildJava();
+        if (ji.home != null && new File(ji.home).isDirectory()) env.put("JAVA_HOME", ji.home);
+        env.put("LIVEN_MODULE_DIR", cfg.moduleDir.getAbsolutePath());
+        env.put("LIVEN_PROJECT_ROOT", cfg.projectRoot.getAbsolutePath());
+        env.put("LIVEN_STATE_DIR", stateDir.getAbsolutePath());
+        env.put("LIVEN_CLASSPATH_FILE", cpFile.getAbsolutePath());
+        res.command = Util.commandLine(cmd);
+        Util.CommandResult r = Util.runWithShellIfNeeded(cmd, cfg.moduleDir, env, 600000);
+        res.exit = r.exit;
+        res.ms = r.ms;
+        saveBuildLog(r.output());
+        res.output = Util.truncate(r.output(), 1500);
+        res.logFile = buildLog.getAbsolutePath();
+        if (r.exit != 0) {
+            res.ok = false; res.reason = "compile_command_failed";
+            return res;
+        }
+        if (needClasspath && cpFile.isFile()) {
+            try {
+                classpathEntries = splitClasspath(Util.readText(cpFile).trim());
+            } catch (IOException e) {
+                res.ok = false; res.reason = "classpath_read_failed"; res.output = e.toString(); return res;
+            }
+        }
+        refreshClassRoots();
+        detectBootVersionFromClasspath();
+        res.ok = true;
         return res;
     }
 
@@ -555,11 +628,8 @@ public final class ProjectContext {
         if (multi) {
             f = new File(cfg.projectRoot, "pom.xml");
             String aid = mavenArtifactId(pom);
-            String patternFile = new File(stateDir, "cp-${project.artifactId}.txt").getAbsolutePath();
-            outFile = patternFile;
-            cmd.add(mvn);
-            cmd.add("-q");
-            cmd.add("-DskipTests");
+            outFile = cpFile.getAbsolutePath();
+            cmd.addAll(Util.executableCommand(mvn, "-q", "-DskipTests"));
             cmd.addAll(cfg.mavenArgs);
             cmd.add("-f");
             cmd.add(f.getAbsolutePath());
@@ -575,9 +645,7 @@ public final class ProjectContext {
             // remember artifact id for output resolution
             res.reason = "artifactId=" + (aid == null ? "" : aid);
         } else {
-            cmd.add(mvn);
-            cmd.add("-q");
-            cmd.add("-DskipTests");
+            cmd.addAll(Util.executableCommand(mvn, "-q", "-DskipTests"));
             cmd.addAll(cfg.mavenArgs);
             cmd.add("-f");
             cmd.add(f.getAbsolutePath());
@@ -591,11 +659,15 @@ public final class ProjectContext {
         Map<String, String> env = new LinkedHashMap<String, String>();
         JavaInfo ji = buildJava();
         if (ji.home != null && new File(ji.home).isDirectory()) env.put("JAVA_HOME", ji.home);
+        // Honor project-local .mvn/jvm.config / .mvn/maven.config? Maven discovers .mvn upward from cwd;
+        // keep cwd as moduleDir so wrapper/project layouts resolve as users expect.
         res.command = Util.commandLine(cmd);
         Util.CommandResult r = Util.runWithShellIfNeeded(cmd, cfg.moduleDir, env, 600000);
         res.exit = r.exit;
         res.ms = r.ms;
-        res.output = Util.truncate(r.output(), 8000);
+        saveBuildLog(r.output());
+        res.output = Util.truncate(r.output(), 1500);
+        res.logFile = buildLog.getAbsolutePath();
         if (r.exit != 0) {
             res.ok = false;
             res.reason = "maven_failed";
@@ -611,6 +683,9 @@ public final class ProjectContext {
                 if (c1.isFile() && c1.length() > 0) chosen = c1;
                 else if (c2.isFile() && c2.length() > 0) chosen = c2;
                 else if (c3.isFile() && c3.length() > 0) chosen = c3;
+                else if (c1.isFile()) chosen = c1;
+                else if (c2.isFile()) chosen = c2;
+                else if (c3.isFile()) chosen = c3;
                 if (chosen != cpFile) {
                     try {
                         byte[] b = Util.readBytes(chosen);
@@ -620,7 +695,7 @@ public final class ProjectContext {
                     }
                 }
             }
-            if (!cpFile.isFile() || cpFile.length() == 0) {
+            if (!cpFile.isFile()) {
                 res.ok = false;
                 res.reason = "classpath_not_generated";
                 res.output = "dependency:build-classpath did not produce " + cpFile + "\n" + res.output;
@@ -641,42 +716,141 @@ public final class ProjectContext {
         return res;
     }
 
-    /** Module's own target/classes first, then sibling reactor modules' target/classes. */
+    /** Recursively discover Maven reactor module directories from <modules> (supports nested aggregators). */
+    private List<File> mavenReactorModuleDirs() {
+        List<File> out = new ArrayList<File>();
+        Set<String> seen = new HashSet<String>();
+        File rootPom = new File(cfg.projectRoot, "pom.xml");
+        if (rootPom.isFile()) collectMavenModules(cfg.projectRoot, rootPom, out, seen, 0);
+        if (out.isEmpty()) {
+            // Fallback for non-standard aggregators: direct child directories containing a pom.
+            File[] kids = cfg.projectRoot.listFiles();
+            if (kids != null) {
+                for (File k : kids) {
+                    if (k.isDirectory() && new File(k, "pom.xml").isFile()) out.add(k);
+                }
+            }
+        }
+        final File root = cfg.projectRoot;
+        java.util.Collections.sort(out, new java.util.Comparator<File>() {
+            public int compare(File a, File b) {
+                return Util.relative(root, a).compareTo(Util.relative(root, b));
+            }
+        });
+        return out;
+    }
+
+    private void collectMavenModules(File pomDir, File pom, List<File> out, Set<String> seen, int depth) {
+        if (depth > 8) return;
+        try {
+            String text = Util.readText(pom);
+            Matcher mm = Pattern.compile("(?s)<modules>(.*?)</modules>").matcher(text);
+            while (mm.find()) {
+                Matcher im = Pattern.compile("<module>\\s*([^<]+?)\\s*</module>").matcher(mm.group(1));
+                while (im.find()) {
+                    String rel = im.group(1).trim();
+                    if (rel.isEmpty() || rel.contains("${")) continue;
+                    File child = new File(pomDir, rel);
+                    try { child = child.getCanonicalFile(); } catch (IOException ignored) {}
+                    String key = child.getAbsolutePath();
+                    if (!child.isDirectory() || !seen.add(key)) continue;
+                    out.add(child);
+                    File childPom = new File(child, "pom.xml");
+                    if (childPom.isFile()) collectMavenModules(child, childPom, out, seen, depth + 1);
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    /** Module's own target/classes first, then all reactor modules' target/classes (including nested). */
     private List<String> mavenReactorClassRoots() {
         List<String> out = new ArrayList<String>();
         File own = new File(cfg.moduleDir, "target/classes");
         out.add(own.getAbsolutePath());
-        File[] kids = cfg.projectRoot.listFiles();
-        if (kids != null) {
-            java.util.Arrays.sort(kids, new java.util.Comparator<File>() {
-                public int compare(File a, File b) { return a.getName().compareTo(b.getName()); }
-            });
-            for (File k : kids) {
-                if (!k.isDirectory()) continue;
-                if (k.equals(cfg.moduleDir)) continue;
-                if (!new File(k, "pom.xml").isFile()) continue;
-                File tc = new File(k, "target/classes");
-                if (tc.isDirectory()) {
-                    String p = tc.getAbsolutePath();
-                    if (!out.contains(p)) out.add(p);
-                }
+        String ownCanon = Util.canonicalPath(cfg.moduleDir);
+        List<File> dirs = new ArrayList<File>();
+        dirs.add(cfg.moduleDir);
+        for (File d : mavenReactorModuleDirs()) {
+            if (!Util.canonicalPath(d).equals(ownCanon)) dirs.add(d);
+        }
+        for (File d : dirs) {
+            File tc = new File(d, "target/classes");
+            if (tc.isDirectory()) {
+                String p = tc.getAbsolutePath();
+                if (!out.contains(p)) out.add(p);
             }
         }
         return out;
     }
 
     private void addReactorClassRoots() {
-        // Add sibling module target/classes so reactor output is preferred over stale jars.
-        File root = cfg.projectRoot;
-        File[] kids = root.listFiles();
+        // Add reactor module target/classes so fresh reactor output is preferred over stale jars.
+        for (String p : mavenReactorClassRoots()) {
+            if (!classpathEntries.contains(p)) classpathEntries.add(p);
+        }
+    }
+
+    private static final String[] GRADLE_CLASS_CANDIDATES = {
+            "build/classes/java/main", "build/classes/kotlin/main", "build/resources/main"
+    };
+
+    private List<File> gradleProjectDirs() {
+        List<File> out = new ArrayList<File>();
+        Set<String> seen = new HashSet<String>();
+        collectGradleProjectDirs(cfg.projectRoot, out, seen, 0);
+        return out;
+    }
+
+    private void collectGradleProjectDirs(File dir, List<File> out, Set<String> seen, int depth) {
+        if (depth > 6) return;
+        if (!seen.add(Util.canonicalPath(dir))) return;
+        if (new File(dir, "build.gradle").isFile() || new File(dir, "build.gradle.kts").isFile()) out.add(dir);
+        File[] kids = dir.listFiles();
         if (kids == null) return;
+        java.util.Arrays.sort(kids, new java.util.Comparator<File>() {
+            public int compare(File a, File b) { return a.getName().compareTo(b.getName()); }
+        });
         for (File k : kids) {
-            File tc = new File(k, "target/classes");
-            if (tc.isDirectory()) {
-                String p = tc.getAbsolutePath();
-                if (!classpathEntries.contains(p)) classpathEntries.add(p);
+            if (!k.isDirectory()) continue;
+            String n = k.getName();
+            if (n.startsWith(".") || "build".equals(n) || "node_modules".equals(n) || "target".equals(n)) continue;
+            collectGradleProjectDirs(k, out, seen, depth + 1);
+        }
+    }
+
+    private List<String> gradleClassRoots() {
+        List<String> out = new ArrayList<String>();
+        List<File> dirs = new ArrayList<File>();
+        dirs.add(cfg.moduleDir);
+        File settings = new File(cfg.projectRoot, "settings.gradle");
+        if (!settings.isFile()) settings = new File(cfg.projectRoot, "settings.gradle.kts");
+        if (settings.isFile()) {
+            String ownCanon = Util.canonicalPath(cfg.moduleDir);
+            for (File d : gradleProjectDirs()) {
+                if (!Util.canonicalPath(d).equals(ownCanon)) dirs.add(d);
             }
         }
+        for (File d : dirs) {
+            boolean any = false;
+            for (String c : GRADLE_CLASS_CANDIDATES) {
+                File f = new File(d, c);
+                if (f.isDirectory()) {
+                    String p = f.getAbsolutePath();
+                    if (!out.contains(p)) out.add(p);
+                    any = true;
+                }
+            }
+            if (!any && d.equals(cfg.moduleDir)) {
+                out.add(new File(d, "build/classes/java/main").getAbsolutePath());
+            }
+        }
+        return out;
+    }
+
+    private String gradleProjectPath() {
+        if (cfg.moduleRel == null || cfg.moduleRel.isEmpty()) return ":";
+        String p = ":" + cfg.moduleRel.replace('/', ':');
+        return p;
     }
 
     private BuildResult buildGradle(boolean needClasspath, BuildResult res) {
@@ -687,19 +861,30 @@ public final class ProjectContext {
             res.output = "Gradle executable/wrapper not found";
             return res;
         }
+        String projectPath = gradleProjectPath();
         List<String> cmd = new ArrayList<String>();
-        cmd.add(gradle);
-        cmd.add("-q");
+        cmd.addAll(Util.executableCommand(gradle, "-q"));
         cmd.addAll(cfg.gradleArgs);
+        if (!hasArg(cfg.gradleArgs, "--no-daemon") && Util.env("LIVEN_GRADLE_DAEMON") == null) {
+            // Keep Gradle daemon normal by default; CI can set LIVEN_GRADLE_DAEMON=0 -> --no-daemon.
+        }
+        if ("0".equals(Util.env("LIVEN_GRADLE_DAEMON"))) cmd.add("--no-daemon");
         File init = initGradleFile;
         try {
             Util.writeText(init,
-                    "allprojects {\n" +
-                    "  tasks.register('livenPrintClasspath') {\n" +
-                    "    doLast {\n" +
-                    "      def cp = ''\n" +
-                    "      try { cp = sourceSets.main.runtimeClasspath.files.collect { it.absolutePath }.join(File.pathSeparator) } catch (Throwable t) { }\n" +
-                    "      println('LIVEN_CLASSPATH=' + cp)\n" +
+                    "allprojects { p ->\n" +
+                    "  p.plugins.withId('java') {\n" +
+                    "    p.tasks.register('livenPrintClasspath') {\n" +
+                    "      dependsOn p.tasks.named('classes')\n" +
+                    "      doLast {\n" +
+                    "        def ss = p.extensions.findByName('sourceSets')\n" +
+                    "        def files = new LinkedHashSet<File>()\n" +
+                    "        files.addAll(ss.main.runtimeClasspath.files)\n" +
+                    "        files.addAll(ss.main.output.classesDirs.files)\n" +
+                    "        if (ss.main.output.resourcesDir != null) files.add(ss.main.output.resourcesDir)\n" +
+                    "        def cp = files.findAll { it != null }.collect { it.absolutePath }.join(File.pathSeparator)\n" +
+                    "        println('LIVEN_CLASSPATH=' + cp)\n" +
+                    "      }\n" +
                     "    }\n" +
                     "  }\n" +
                     "}\n");
@@ -708,16 +893,21 @@ public final class ProjectContext {
         }
         cmd.add("--init-script");
         cmd.add(init.getAbsolutePath());
-        cmd.add("classes");
-        if (needClasspath) cmd.add("livenPrintClasspath");
+        cmd.add(taskFor(projectPath, "classes"));
+        if (needClasspath) cmd.add(taskFor(projectPath, "livenPrintClasspath"));
         Map<String, String> env = new LinkedHashMap<String, String>();
         JavaInfo ji = buildJava();
         if (ji.home != null && new File(ji.home).isDirectory()) env.put("JAVA_HOME", ji.home);
+        File settings = new File(cfg.projectRoot, "settings.gradle");
+        if (!settings.isFile()) settings = new File(cfg.projectRoot, "settings.gradle.kts");
+        File cwd = (settings.isFile() && cfg.projectRoot.isDirectory()) ? cfg.projectRoot : cfg.moduleDir;
         res.command = Util.commandLine(cmd);
-        Util.CommandResult r = Util.runWithShellIfNeeded(cmd, cfg.moduleDir, env, 600000);
+        Util.CommandResult r = Util.runWithShellIfNeeded(cmd, cwd, env, 600000);
         res.exit = r.exit;
         res.ms = r.ms;
-        res.output = Util.truncate(r.output(), 8000);
+        saveBuildLog(r.output());
+        res.output = Util.truncate(r.output(), 1500);
+        res.logFile = buildLog.getAbsolutePath();
         if (r.exit != 0) {
             res.ok = false;
             res.reason = "gradle_failed";
@@ -725,8 +915,15 @@ public final class ProjectContext {
         }
         if (needClasspath) {
             String found = null;
-            for (String line : Util.splitLines(r.output())) {
-                if (line.startsWith("LIVEN_CLASSPATH=")) found = line.substring("LIVEN_CLASSPATH=".length()).trim();
+            for (String line : Util.splitLines(r.stdout)) {
+                String t = line.trim();
+                if (t.startsWith("LIVEN_CLASSPATH=")) found = t.substring("LIVEN_CLASSPATH=".length());
+            }
+            if (found == null) {
+                for (String line : Util.splitLines(r.output())) {
+                    String t = line.trim();
+                    if (t.startsWith("LIVEN_CLASSPATH=")) found = t.substring("LIVEN_CLASSPATH=".length());
+                }
             }
             if (found == null) {
                 res.ok = false; res.reason = "classpath_not_generated";
@@ -734,11 +931,30 @@ public final class ProjectContext {
                 return res;
             }
             classpathEntries = splitClasspath(found);
+            for (String p : gradleClassRoots()) {
+                if (!classpathEntries.contains(p)) classpathEntries.add(p);
+            }
         }
         refreshClassRoots();
         detectBootVersionFromClasspath();
         res.ok = true;
         return res;
+    }
+
+    private static boolean hasArg(List<String> args, String exact) {
+        for (String a : args) if (exact.equals(a)) return true;
+        return false;
+    }
+
+    private static String taskFor(String projectPath, String task) {
+        if (projectPath == null || projectPath.isEmpty() || ":".equals(projectPath)) return task;
+        return projectPath + ":" + task;
+    }
+
+    private void saveBuildLog(String output) {
+        try {
+            Util.writeText(buildLog, output == null ? "" : output);
+        } catch (IOException ignored) {}
     }
 
     private List<String> splitClasspath(String text) {
@@ -767,12 +983,16 @@ public final class ProjectContext {
                 out.add(new File(cfg.moduleDir, "target/classes").getAbsolutePath());
             }
         } else {
-            String[] candidates = {"build/classes/java/main", "build/classes/kotlin/main", "build/resources/main"};
-            for (String c : candidates) {
-                File f = new File(cfg.moduleDir, c);
-                if (f.isDirectory()) out.add(f.getAbsolutePath());
+            out.addAll(gradleClassRoots());
+        }
+        // Extra classpath directories are watched/published like class roots so external modules can hot reload.
+        for (String e : cfg.extraClasspath) {
+            File f = new File(e);
+            if (!f.isAbsolute()) f = new File(cfg.moduleDir, e);
+            if (f.isDirectory()) {
+                String p = f.getAbsolutePath();
+                if (!out.contains(p)) out.add(p);
             }
-            if (out.isEmpty()) out.add(new File(cfg.moduleDir, "build/classes/java/main").getAbsolutePath());
         }
         classRoots = out;
     }
@@ -780,6 +1000,36 @@ public final class ProjectContext {
     public List<String> classRoots() {
         if (classRoots.isEmpty()) refreshClassRoots();
         return classRoots;
+    }
+
+    /** Source/resource roots watched by `liven watch` (module + reactor siblings + watchPaths + extraClasspath). */
+    public List<String> watchRoots() {
+        List<String> out = new ArrayList<String>();
+        List<File> mods = new ArrayList<File>();
+        mods.add(cfg.moduleDir);
+        String tool = detectBuildTool();
+        if ("maven".equals(tool)) {
+            for (File d : mavenReactorModuleDirs()) if (!mods.contains(d)) mods.add(d);
+        } else if ("gradle".equals(tool)) {
+            for (File d : gradleProjectDirs()) if (!mods.contains(d)) mods.add(d);
+        }
+        for (File d : mods) {
+            for (String rel : new String[]{"src/main/java", "src/main/kotlin", "src/main/resources", "src/main/groovy"}) {
+                File f = new File(d, rel);
+                if (f.isDirectory() && !out.contains(f.getAbsolutePath())) out.add(f.getAbsolutePath());
+            }
+        }
+        for (String w : cfg.watchPaths) {
+            File f = new File(w);
+            if (!f.isAbsolute()) f = new File(cfg.moduleDir, w);
+            if (f.exists() && !out.contains(f.getAbsolutePath())) out.add(f.getAbsolutePath());
+        }
+        for (String e : cfg.extraClasspath) {
+            File f = new File(e);
+            if (!f.isAbsolute()) f = new File(cfg.moduleDir, e);
+            if (f.exists() && !out.contains(f.getAbsolutePath())) out.add(f.getAbsolutePath());
+        }
+        return out;
     }
 
     /** Refresh class roots after an external build without re-running static source detection. */
@@ -814,18 +1064,22 @@ public final class ProjectContext {
     }
 
     public static List<String> reactorModuleRoots(ProjectConfig cfg) {
-        List<String> out = new ArrayList<String>();
-        if ("maven".equals(new ProjectContext(cfg).detectBuildTool()) && !cfg.moduleRel.isEmpty()) {
-            File root = cfg.projectRoot;
-            File[] kids = root.listFiles();
-            if (kids != null) {
-                for (File k : kids) {
-                    if (new File(k, "pom.xml").isFile() && new File(k, "target/classes").isDirectory()) {
-                        out.add(new File(k, "target/classes").getAbsolutePath());
-                    }
-                }
-            }
+        ProjectContext ctx = new ProjectContext(cfg);
+        String tool = ctx.detectBuildTool();
+        if ("maven".equals(tool)) {
+            if (cfg.moduleRel.isEmpty()) return new ArrayList<String>();
+            List<String> out = new ArrayList<String>();
+            for (String p : ctx.mavenReactorClassRoots()) if (!out.contains(p)) out.add(p);
+            return out;
         }
-        return out;
+        if ("gradle".equals(tool)) {
+            File settings = new File(cfg.projectRoot, "settings.gradle");
+            if (!settings.isFile()) settings = new File(cfg.projectRoot, "settings.gradle.kts");
+            if (!settings.isFile()) return new ArrayList<String>();
+            List<String> out = new ArrayList<String>();
+            for (String p : ctx.gradleClassRoots()) if (!out.contains(p)) out.add(p);
+            return out;
+        }
+        return new ArrayList<String>();
     }
 }

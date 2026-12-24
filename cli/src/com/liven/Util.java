@@ -6,6 +6,8 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -341,7 +343,7 @@ public final class Util {
         if (direct.isAbsolute() && direct.isFile()) return direct.getPath();
         String path = env("PATH");
         if (path == null) return null;
-        String[] exts = WINDOWS ? new String[]{"", ".exe", ".cmd", ".bat"} : new String[]{""};
+        String[] exts = WINDOWS ? new String[]{".exe", ".cmd", ".bat", ""} : new String[]{""};
         for (String dir : path.split(Patterns.PATH_SEP)) {
             if (dir.trim().isEmpty()) continue;
             for (String ext : exts) {
@@ -432,6 +434,116 @@ public final class Util {
             return new String(b, StandardCharsets.UTF_8);
         } catch (Throwable e) {
             return new String(b, Charset.defaultCharset());
+        }
+    }
+
+    /** Split a simple command string into tokens, honoring single/double quotes. */
+    public static List<String> splitCommand(String s) {
+        List<String> out = new ArrayList<String>();
+        if (s == null) return out;
+        StringBuilder cur = new StringBuilder();
+        char quote = 0;
+        boolean has = false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (quote != 0) {
+                if (c == quote) quote = 0;
+                else cur.append(c);
+            } else if (c == '\'' || c == '"') {
+                quote = c;
+                has = true;
+            } else if (Character.isWhitespace(c)) {
+                if (has || cur.length() > 0) {
+                    out.add(cur.toString());
+                    cur.setLength(0);
+                    has = false;
+                }
+            } else {
+                cur.append(c);
+            }
+        }
+        if (has || cur.length() > 0) out.add(cur.toString());
+        return out;
+    }
+
+    /** Build process command prefix for an executable; POSIX wrapper scripts without +x run via /bin/sh. */
+    public static List<String> executableCommand(String exe, String... args) {
+        List<String> out = new ArrayList<String>();
+        if (exe == null) return out;
+        if (!WINDOWS) {
+            File f = new File(exe);
+            String n = f.getName();
+            if (f.isFile() && !f.canExecute() && ("mvnw".equals(n) || "gradlew".equals(n))) {
+                out.add("/bin/sh");
+            }
+        }
+        out.add(exe);
+        for (String a : args) out.add(a);
+        return out;
+    }
+
+    /** Normalize a configured command: one token list stays as-is; a single string is split on whitespace/quotes. */
+    public static List<String> commandTokens(List<String> configured) {
+        List<String> out = new ArrayList<String>();
+        if (configured == null) return out;
+        if (configured.size() == 1) {
+            String only = configured.get(0);
+            if (only != null && (only.trim().contains(" ") || only.trim().contains("\t"))) {
+                return splitCommand(only);
+            }
+        }
+        for (String s : configured) if (s != null && !s.isEmpty()) out.add(s);
+        return out;
+    }
+
+    public static final class DownloadResult {
+        public final boolean ok;
+        public final int code;
+        public final byte[] bytes;
+        public final String error;
+        public final String url;
+
+        DownloadResult(boolean ok, int code, byte[] bytes, String error, String url) {
+            this.ok = ok;
+            this.code = code;
+            this.bytes = bytes == null ? new byte[0] : bytes;
+            this.error = error;
+            this.url = url;
+        }
+    }
+
+    /** Fetch an HTTP(S) URL into memory (bounded), used for small tool downloads such as HotSwapAgent. */
+    public static DownloadResult httpDownload(String url, int timeoutMs, int maxBytes) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setInstanceFollowRedirects(true);
+            conn.setConnectTimeout(timeoutMs);
+            conn.setReadTimeout(timeoutMs);
+            conn.setRequestProperty("User-Agent", "liven/" + Main.VERSION);
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) {
+                return new DownloadResult(false, code, null, "HTTP " + code, url);
+            }
+            InputStream in = conn.getInputStream();
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            try {
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = in.read(buf)) >= 0) {
+                    if (out.size() + n > maxBytes) {
+                        return new DownloadResult(false, code, null, "download exceeds " + maxBytes + " bytes", url);
+                    }
+                    out.write(buf, 0, n);
+                }
+            } finally {
+                in.close();
+            }
+            return new DownloadResult(true, code, out.toByteArray(), null, url);
+        } catch (Exception e) {
+            return new DownloadResult(false, -1, null, e.toString(), url);
+        } finally {
+            if (conn != null) conn.disconnect();
         }
     }
 }

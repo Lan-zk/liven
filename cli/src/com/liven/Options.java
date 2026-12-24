@@ -11,16 +11,18 @@ import java.util.Set;
 /** Simple command line parser: first non-flag token is the command; --key value / --key=value / --flag. */
 public final class Options {
     private static final Set<String> REPEATABLE = new HashSet<String>(Arrays.asList(
-            "maven-arg", "jvm-arg", "program-arg", "extra-classpath"
+            "maven-arg", "jvm-arg", "program-arg", "extra-classpath", "verify-command", "watch-path"
     ));
 
     public String command;
     public final Map<String, String> values = new LinkedHashMap<String, String>();
     public final Map<String, List<String>> multi = new LinkedHashMap<String, List<String>>();
     public final List<String> positional = new ArrayList<String>();
+    public final List<String> rawArgs = new ArrayList<String>();
 
     public static Options parse(String[] args) {
         Options o = new Options();
+        o.rawArgs.addAll(Arrays.asList(args));
         int i = 0;
         if (args.length > 0 && !args[0].startsWith("--")) {
             o.command = args[0];

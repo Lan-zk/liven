@@ -42,39 +42,78 @@ public final class ProjectConfig {
     public int reloadTimeoutMs = 10000;
     public int springReloadDelayMs = 1600;
     public boolean autoRestartOnUnsupported;
+    public List<String> verifyCommand = new ArrayList<String>();
+    public String verifyUrl;
+    public String verifyExpect;
+    public int verifyTimeoutSec = 30;
+    public List<String> watchPaths = new ArrayList<String>();
+    public int watchIntervalMs = 600;
+    public int watchDebounceMs = 500;
     public Map<String, Object> raw = new LinkedHashMap<String, Object>();
     public String configSource = "(defaults)";
+    public List<String> configFiles = new ArrayList<String>();
 
     public static ProjectConfig load(File projectRoot, Options opts) {
         ProjectConfig c = new ProjectConfig();
         c.projectRoot = projectRoot.getAbsoluteFile();
+
+        // Layering (later overrides scalars; arrays append and env maps merge):
+        // global ~/.liven/config.json -> root project -> module project -> root local -> module local -> CLI.
+        File globalFile = new File(Util.homeDir(), "config.json");
         File rootCfg = configFile(projectRoot);
-        Map<String, Object> rootJson = rootCfg == null ? null : readJson(rootCfg);
-        Map<String, Object> merged = new LinkedHashMap<String, Object>();
-        if (rootJson != null) {
-            mergeMap(merged, rootJson);
-            c.configSource = rootCfg.getPath();
-        }
-        c.moduleExplicit = opts.get("module", Json.str(rootJson == null ? null : rootJson, "module", null));
-        if (c.moduleExplicit == null) c.moduleExplicit = Json.str(rootJson, "module", null);
+        File rootLocalFile = new File(projectRoot, ".liven.local.json");
+        Map<String, Object> globalMap = readJson(globalFile);
+        Map<String, Object> rootProjMap = readJson(rootCfg);
+        Map<String, Object> rootLocalMap = readJson(rootLocalFile);
+
+        Map<String, Object> pre = new LinkedHashMap<String, Object>();
+        mergeMap(pre, globalMap);
+        mergeMap(pre, rootProjMap);
+        mergeMap(pre, rootLocalMap);
+
+        c.moduleExplicit = opts != null && opts.has("module")
+                ? opts.get("module", null)
+                : Json.str(pre, "module", null);
         c.moduleRel = c.moduleExplicit == null ? "" : c.moduleExplicit.replace('\\', '/');
         while (c.moduleRel.startsWith("/")) c.moduleRel = c.moduleRel.substring(1);
         while (c.moduleRel.endsWith("/") && c.moduleRel.length() > 0) c.moduleRel = c.moduleRel.substring(0, c.moduleRel.length() - 1);
         c.moduleDir = c.moduleRel.isEmpty() ? c.projectRoot : new File(c.projectRoot, c.moduleRel);
+
         File moduleJsonFile = c.moduleDir.equals(c.projectRoot) ? null : configFile(c.moduleDir);
-        if (moduleJsonFile != null) {
-            Map<String, Object> mj = readJson(moduleJsonFile);
-            if (mj != null) {
-                mergeMap(merged, mj);
-                c.configSource = c.configSource + " + " + moduleJsonFile.getPath();
+        File moduleLocalFile = c.moduleDir.equals(c.projectRoot) ? null : new File(c.moduleDir, ".liven.local.json");
+        Map<String, Object> moduleProjMap = readJson(moduleJsonFile);
+        Map<String, Object> moduleLocalMap = readJson(moduleLocalFile);
+
+        Map<String, Object> merged = new LinkedHashMap<String, Object>();
+        List<File> loadedFiles = new ArrayList<File>();
+        addLayer(merged, loadedFiles, globalFile, globalMap);
+        addLayer(merged, loadedFiles, rootCfg, rootProjMap);
+        addLayer(merged, loadedFiles, moduleJsonFile, moduleProjMap);
+        addLayer(merged, loadedFiles, rootLocalFile, rootLocalMap);
+        addLayer(merged, loadedFiles, moduleLocalFile, moduleLocalMap);
+        for (File f : loadedFiles) c.configFiles.add(f.getPath());
+        if (!c.configFiles.isEmpty()) {
+            StringBuilder sb = new StringBuilder();
+            for (String p : c.configFiles) {
+                if (sb.length() > 0) sb.append(" + ");
+                sb.append(p);
             }
+            c.configSource = sb.toString();
         }
+
         c.raw = merged;
         c.applyMap(merged);
         c.applyOptions(opts);
         return c;
     }
 
+    private static void addLayer(Map<String, Object> merged, List<File> loadedFiles, File f, Map<String, Object> json) {
+        if (json == null || f == null) return;
+        mergeMap(merged, json);
+        if (!loadedFiles.contains(f)) loadedFiles.add(f);
+    }
+
+    /** Precedence: root project .liven.json (legacy .hotdev.json accepted) -> module project config. */
     private static File configFile(File dir) {
         File f = new File(dir, ".liven.json");
         if (f.isFile()) return f;
@@ -84,12 +123,17 @@ public final class ProjectConfig {
 
     @SuppressWarnings("unchecked")
     private static void mergeMap(Map<String, Object> into, Map<String, Object> from) {
+        if (from == null) return;
         for (Map.Entry<String, Object> e : from.entrySet()) {
             Object nv = e.getValue();
             Object ov = into.get(e.getKey());
             if (nv instanceof Map && ov instanceof Map) {
                 Map<String, Object> m = new LinkedHashMap<String, Object>((Map<String, Object>) ov);
                 mergeMap(m, (Map<String, Object>) nv);
+                into.put(e.getKey(), m);
+            } else if (nv instanceof List && ov instanceof List) {
+                List<Object> m = new ArrayList<Object>((List<Object>) ov);
+                for (Object o : (List<Object>) nv) if (!m.contains(o)) m.add(o);
                 into.put(e.getKey(), m);
             } else {
                 into.put(e.getKey(), nv);
@@ -132,6 +176,13 @@ public final class ProjectConfig {
         appendList(extraClasspath, Json.stringList(m, "extraClasspath"));
         appendList(classRoots, Json.stringList(m, "classRoots"));
         appendList(compileCommand, Json.stringList(m, "compileCommand"));
+        appendList(verifyCommand, Json.stringList(m, "verifyCommand"));
+        verifyUrl = firstNonEmpty(Json.str(m, "verifyUrl", null), verifyUrl);
+        verifyExpect = firstNonEmpty(Json.str(m, "verifyExpect", null), verifyExpect);
+        verifyTimeoutSec = Json.integer(m, "verifyTimeoutSec", verifyTimeoutSec);
+        appendList(watchPaths, Json.stringList(m, "watchPaths"));
+        watchIntervalMs = Json.integer(m, "watchIntervalMs", watchIntervalMs);
+        watchDebounceMs = Json.integer(m, "watchDebounceMs", watchDebounceMs);
         startTimeoutSec = Json.integer(m, "startTimeoutSec", startTimeoutSec);
         reloadTimeoutMs = Json.integer(m, "reloadTimeoutMs", reloadTimeoutMs);
         springReloadDelayMs = Json.integer(m, "springReloadDelayMs", springReloadDelayMs);
@@ -169,6 +220,17 @@ public final class ProjectConfig {
         if (o.has("context-path")) contextPath = o.get("context-path", contextPath);
         if (o.has("health-url")) healthUrl = o.get("health-url", healthUrl);
         if (o.has("ready-pattern")) readyPattern = o.get("ready-pattern", readyPattern);
+        if (o.has("verify-url")) verifyUrl = o.get("verify-url", verifyUrl);
+        if (o.has("verify-expect")) verifyExpect = o.get("verify-expect", verifyExpect);
+        if (o.has("verify-timeout")) verifyTimeoutSec = o.intValue("verify-timeout", verifyTimeoutSec);
+        if (o.has("verify-command")) {
+            for (String s : o.list("verify-command")) verifyCommand.add(s);
+        }
+        if (o.has("watch-path")) {
+            for (String s : o.list("watch-path")) watchPaths.add(s);
+        }
+        if (o.has("watch-interval")) watchIntervalMs = o.intValue("watch-interval", watchIntervalMs);
+        if (o.has("watch-debounce")) watchDebounceMs = o.intValue("watch-debounce", watchDebounceMs);
         if (o.bool("allow-experimental")) allowExperimental = true;
         if (o.has("maven-arg")) {
             for (String s : o.list("maven-arg")) mavenArgs.add(s);
@@ -203,6 +265,7 @@ public final class ProjectConfig {
         m.put("moduleDir", moduleDir.getAbsolutePath());
         m.put("module", moduleRel);
         m.put("configSource", configSource);
+        m.put("configFiles", new ArrayList<String>(configFiles));
         m.put("layer", layer);
         return m;
     }

@@ -76,12 +76,13 @@ public final class LivenAgent {
         }
         if (roots.isEmpty()) throw new IllegalArgumentException("no root.N configured");
 
-        ServerSocket server = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
+        // 绑定通配地址以兼容只启用 IPv6 双栈的系统（如部分 WSL/Linux 环境）；accept 后只接受回环对端。
+        ServerSocket server = new ServerSocket(0, 16);
         server.setReuseAddress(true);
         int port = server.getLocalPort();
         String hs = "#liven agent handshake\nport=" + port + "\ntoken=" + token + "\npid=" + currentPid() + "\n";
         Util.writeTextAtomic(new File(handshake), hs);
-        System.out.println("[liven-agent] listening on 127.0.0.1:" + port + " roots=" + roots.size()
+        System.out.println("[liven-agent] listening on loopback port=" + port + " roots=" + roots.size()
                 + " structuralReject=" + structuralReject);
 
         final ServerSocket srv = server;
@@ -93,6 +94,10 @@ public final class LivenAgent {
                 while (!srv.isClosed()) {
                     try {
                         final Socket client = srv.accept();
+                        if (!isLoopbackPeer(client.getInetAddress())) {
+                            try { client.close(); } catch (Throwable ignored) {}
+                            continue;
+                        }
                         Thread handler = new Thread(new Runnable() {
                             public void run() { handleClient(client, fRoots, fToken, fReject); }
                         }, "liven-agent-conn");
@@ -105,6 +110,14 @@ public final class LivenAgent {
         }, "liven-agent-accept");
         t.setDaemon(true);
         t.start();
+    }
+
+    private static boolean isLoopbackPeer(InetAddress a) {
+        if (a == null) return false;
+        if (a.isLoopbackAddress()) return true;
+        String h = a.getHostAddress();
+        // 双栈 JVM 的 IPv4 回环可能以 IPv4-mapped IPv6 形式出现。
+        return h != null && (h.startsWith("::ffff:127.") || h.startsWith("::ffff:7f"));
     }
 
     private static long currentPid() {

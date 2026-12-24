@@ -1,7 +1,7 @@
 {
   "name": "liven",
   "description": "Local hot reload for Java/Spring Boot projects in coding agents",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": {
     "name": "Lan-zk"
   },

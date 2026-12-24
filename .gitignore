@@ -7,5 +7,12 @@
 *.log
 .idea/
 
+# Machine-local config
+**/.liven.local.json
+
+# Gradle outputs
+/tests/fixtures/**/build/
+**/.gradle/
+
 # CLI build output
 /cli/build/
