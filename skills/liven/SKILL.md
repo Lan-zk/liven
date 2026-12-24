@@ -1,5 +1,6 @@
 ---
 name: liven
+license: MIT
 description: 在 agent 对话里启动本地 Java/Spring Boot 项目并做代码热替换（不重启服务）：用 liven doctor/setup/up/apply/watch/restart/verify 管理 L1（JBR + HotSwapAgent）、L2（自研 Java agent，仅方法体）、L3（重启）。适用于本地开发启动服务、小改动后想立刻生效、跨会话复用已启动服务、或需要判断某类改动能否热替换；不用于远程部署、容器或生产环境。
 ---
 

@@ -8,6 +8,7 @@
 - 启动后的方法体等小改动通过 `apply` 热替换，不重启服务；验证与热替换可合并为一步；
 - 明确区分“已热替换（L2 applied）”“已触发需行为验证（L1 triggered）”“必须重启（restart_required）”“编译失败（compile_error）”“验证失败（verify_failed）”；
 - 无商业授权依赖，只使用开源组件与自研代码；跨 JDK/Boot 版本通过分层兼容；跨 Windows/Linux 运行（macOS 提供脚本与 CI，尚未本地实测）。
+- 项目采用 MIT 许可证（根目录 `LICENSE`，随 skill 分发的副本为 `skills/liven/LICENSE`）。
 
 非目标：远程部署、容器/集群、生产热更新、IDE 插件、MCP 服务。
 

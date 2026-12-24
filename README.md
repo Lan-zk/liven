@@ -305,7 +305,7 @@ CLI 不会自动杀占用进程：按 `occupant` 提示用户停止现有进程�
 
 ## 目录
 
-- `skills/liven/` — 可分发的自包含 Agent Skill（`SKILL.md`、`references/`、`bin/liven.cmd`、`bin/liven.sh`、`bin/liven.jar`）
+- `skills/liven/` — 可分发的自包含 Agent Skill（`SKILL.md`、`references/`、`bin/liven.cmd`、`bin/liven.sh`、`bin/liven.jar`、`LICENSE`）
 - `.claude-plugin/` — Claude Code 插件市场与插件清单
 - `cli/` — CLI 与 L2 agent 源码、构建脚本（`cli/build.ps1`、`cli/build.sh`）
 - `tests/` — 跨平台 smoke 脚本与无依赖 fixtures（Maven/Gradle/嵌套多模块）
@@ -322,3 +322,7 @@ CLI 不会自动杀占用进程：按 `occupant` 提示用户停止现有进程�
 - 多模块 L1 仅验证 Windows + Maven 单层聚合 + JBR21；嵌套 Maven 与 Gradle 多项目当前验证了 L2/L3。
 - macOS 运行路径尚未本地实测（CI 已配置）；`init` 的 module/mainClass 探测针对常见单模块/直接子模块布局，结果需人工确认。
 - 不涉及远程部署、容器、Kubernetes 或生产环境。
+
+## 许可证
+
+本项目采用 [MIT License](LICENSE)（Copyright © 2026 Lan-zk）。`skills/liven/LICENSE` 随 skill 包一并分发。
